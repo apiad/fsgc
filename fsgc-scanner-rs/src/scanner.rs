@@ -32,6 +32,11 @@ pub struct ScanSnapshot {
     pub root_size: u64,
 }
 
+#[derive(Serialize, Deserialize, Debug)]
+pub struct FinalResult {
+    pub candidates: Vec<CandidateEntry>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum ScanState {
     None,
@@ -78,7 +83,6 @@ pub struct Scanner {
     pub root: Arc<DirectoryNode>,
     pub signatures: Vec<Signature>,
     pub path_to_node: DashMap<PathBuf, Arc<DirectoryNode>>,
-    pub visited: DashMap<PathBuf, bool>,
 }
 
 impl Scanner {
@@ -90,7 +94,6 @@ impl Scanner {
             root,
             signatures,
             path_to_node,
-            visited: DashMap::new(),
         }
     }
 
@@ -238,7 +241,7 @@ impl Scanner {
             *current.state.write() = ScanState::Exploring;
 
             // 2. Termination Check
-            if current.children.is_empty() || *current.is_fully_explored.read() {
+            if *current.is_fully_explored.read() {
                 break;
             }
 
@@ -266,7 +269,7 @@ impl Scanner {
         // Clean up unused code (commented out parts and parent logic)
         // The logic for propagating deltas upwards is complex and will be
         // implemented in a later step. For now, it's a placeholder.
-        if let Some(parent) = &node.parent {
+        if let Some(_parent) = &node.parent {
              // Placeholder for future delta propagation
         }
     }

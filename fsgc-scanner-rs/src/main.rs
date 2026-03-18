@@ -1,26 +1,41 @@
 use std::path::PathBuf;
 use std::time::Duration;
 use std::thread;
-use std::env;
+use clap::Parser;
 
 mod scanner;
-use scanner::{ScanSnapshot, Scanner, Signature}; // Import Signature from scanner module
+use scanner::{ScanSnapshot, Scanner, Signature, CandidateEntry, FinalResult};
 
-// Removed duplicate ScanSnapshot struct definition from here
+#[derive(Parser, Debug)]
+#[command(author, version, about, long_about = None)]
+struct Args {
+    /// Root path to scan
+    #[arg(default_value = ".")]
+    root_path: PathBuf,
+
+    /// Signatures as a JSON string
+    #[arg(short, long)]
+    signatures: Option<String>,
+}
 
 fn main() {
-    let root_path_str = env::args().nth(1).unwrap_or_else(|| ".".to_string());
-    let root_path = PathBuf::from(root_path_str);
+    let args = Args::parse();
 
-    // Load signatures from scanner module (or a placeholder for now)
-    let signatures: Vec<Signature> = Vec::new(); // Placeholder
+    let signatures: Vec<Signature> = if let Some(sig_json) = args.signatures {
+        serde_json::from_str(&sig_json).unwrap_or_else(|e| {
+            eprintln!("Error parsing signatures: {}", e);
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
 
-    let scanner = Scanner::new(root_path, signatures);
+    let scanner = Scanner::new(args.root_path, signatures);
     let root_node = scanner.root.clone();
 
     let mut iteration_count = 0;
-    let max_iterations = 100; // Arbitrary limit for this basic loop
-    let snapshot_interval = 10; // Print snapshot every 10 iterations
+    let max_iterations = 100;
+    let snapshot_interval = 10;
 
     loop {
         if iteration_count >= max_iterations {
@@ -29,13 +44,15 @@ fn main() {
 
         scanner.mcts_iteration(root_node.clone());
         
-        // Update root node size in case it changed during iteration
         let current_size = *root_node.size.read();
 
         if iteration_count % snapshot_interval == 0 {
+            let candidates_count = scanner.path_to_node.iter()
+                .filter(|entry| entry.value().signature.read().is_some())
+                .count();
             let snapshot = ScanSnapshot {
-                scanned_count: iteration_count, // Simplified for now
-                candidates_count: 0, // Will be populated later
+                scanned_count: iteration_count,
+                candidates_count,
                 status: "scanning".to_string(),
                 root_size: current_size,
             };
@@ -43,15 +60,35 @@ fn main() {
         }
 
         iteration_count += 1;
-        thread::sleep(Duration::from_millis(10)); // Small sleep to avoid busy-waiting
+        thread::sleep(Duration::from_millis(10));
     }
 
-    // Final snapshot
+    let final_candidates: Vec<CandidateEntry> = scanner.path_to_node.iter()
+        .filter_map(|entry| {
+            let node = entry.value();
+            let sig = node.signature.read();
+            if let Some(s) = &*sig {
+                Some(CandidateEntry {
+                    path: node.path.clone(),
+                    size: *node.size.read(),
+                    score: s.priority,
+                    signature_name: s.name.clone(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+
     let final_snapshot = ScanSnapshot {
         scanned_count: iteration_count,
-        candidates_count: 0, // Will be populated later
+        candidates_count: final_candidates.len(),
         status: "finished".to_string(),
         root_size: *root_node.size.read(),
     };
     println!("{}", serde_json::to_string(&final_snapshot).unwrap());
+
+    let final_result = FinalResult { candidates: final_candidates };
+    println!("{}", serde_json::to_string(&final_result).unwrap());
 }
+
