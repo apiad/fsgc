@@ -16,7 +16,7 @@ Put done tasks into the Archive.
 
 ## Active Tasks
 
-- [ ] Port MCTS scanner engine to Rust subprocess. (@apiad) (See plan: plans/port-mcts-to-rust.md)
+- [/] Port MCTS scanner engine to Rust subprocess. (@apiad) (See plan: plans/port-mcts-to-rust.md)
 
 ---
 

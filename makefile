@@ -1,8 +1,11 @@
-.PHONY: all test lint format docs-serve docs-deploy
+.PHONY: all test lint format docs-serve docs-deploy build-rust
 
-all: format lint test
+all: build-rust format lint test
 
-test:
+build-rust:
+	@cd fsgc-scanner-rs && cargo build
+
+test: build-rust
 	@uv run pytest
 
 lint:
