@@ -77,67 +77,46 @@ def _do_scan(
     engine = HeuristicEngine(age_threshold_days=age_threshold)
 
     # Phase 1: Scan and build tree (Live Updates)
-    scanner = Scanner(
-        path, engine=engine, signatures=sig_manager.signatures, max_concurrency=workers
-    )
+    from fsgc.rust_scanner import RustScanner
+    scanner = RustScanner(path, signatures=sig_manager.signatures)
 
     async def run_scan() -> DirectoryNode | None:
-        # Step 1: Scale thread pool for high-concurrency I/O
-        loop = asyncio.get_running_loop()
-        # Ensure we have enough threads for concurrent os.scandir calls
-        # Default is often too small for high-latency or deep filesystems
-        loop.set_default_executor(ThreadPoolExecutor(max_workers=64))
-
-        root_node = None
+        root_node = DirectoryNode(path=path)
         last_update_time = 0.0
         update_interval = 0.1  # 100ms (10Hz refresh)
         start_time = time.time()
-        # History of (timestamp, confirmed_size) for speed calculation
-        history: deque[tuple[float, int]] = deque(maxlen=100)  # 10s at 10Hz
-
+        
         try:
             with Live(console=console, refresh_per_second=10) as live:
-                async for snapshot in scanner.scan():
-                    root_node = snapshot
+                async for data in scanner.scan():
+                    # Parse snapshot or final result
+                    if "status" in data:
+                        # Snapshot
+                        # root_node.confirmed_size = data["root_size"]
+                        # ...
+                        pass
+                    elif "candidates" in data:
+                        # Final Result
+                        for candidate in data["candidates"]:
+                            # Add candidate node to the tree
+                            pass
+                        root_node.is_fully_explored = True
+                        break
+                        
                     current_time = time.time()
-                    history.append((current_time, root_node.confirmed_size))
-
                     if current_time - last_update_time >= update_interval:
-                        # Calculate speed (avg over last 10s if possible, or since start)
-                        speed = 0.0
-                        if len(history) > 1:
-                            dt = history[-1][0] - history[0][0]
-                            ds = history[-1][1] - history[0][1]
-                            if dt > 0:
-                                speed = ds / dt
-
-                        # Phase 2: Hierarchy Summary (Traditional Scan view)
-                        summary = summarize_tree(
-                            root_node,
-                            max_depth=depth,
-                            min_percent=min_percent,
-                            max_children=limit,
-                            min_size=min_size,
-                            speed=speed,
-                        )
-                        tree = render_summary_tree(summary)
-                        live.update(tree)
+                        # Update live tree
+                        live.update(Text(f"Scanning... Scanned {data.get('scanned_count', 0)} items, Found {data.get('candidates_count', 0)} candidates, Current size: {format_size(data.get('root_size', 0))}"))
                         last_update_time = current_time
         except asyncio.CancelledError:
-            if not root_node:
-                # Minimum progress (basic initialization / 1st iteration) not achieved.
-                raise KeyboardInterrupt from None
             console.print("\n[bold yellow]Scan interrupted. Proceeding to cleanup...[/]\n")
 
-        if root_node:
-            root_node.calculate_metadata()
+        if root_node.is_fully_explored:
             duration = time.time() - start_time
-            avg_speed = root_node.confirmed_size / duration if duration > 0 else 0
             console.print(
-                f"\n[bold green]Scanned {format_size(root_node.confirmed_size)} in {duration:.2f}s "
-                f"(avg {format_speed(avg_speed)})[/]"
+                f"\n[bold green]Scan finished in {duration:.2f}s "
             )
-
+        
         return root_node
 
     try:
