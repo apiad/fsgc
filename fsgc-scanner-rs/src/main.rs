@@ -34,19 +34,18 @@ fn main() {
     let root_node = scanner.root.clone();
 
     let mut iteration_count = 0;
-    let max_iterations = 100;
-    let snapshot_interval = 10;
+    let max_iterations = 1000; // Increased for deeper scans
+    let snapshot_interval = 100; // Less frequent snapshots
 
     loop {
-        if iteration_count >= max_iterations {
+        if iteration_count >= max_iterations || *scanner.root.is_fully_explored.read() {
             break;
         }
 
         scanner.mcts_iteration(root_node.clone());
         
-        let current_size = *root_node.size.read();
-
         if iteration_count % snapshot_interval == 0 {
+            let current_size = *root_node.size.read();
             let candidates_count = scanner.path_to_node.iter()
                 .filter(|entry| entry.value().signature.read().is_some())
                 .count();
@@ -60,7 +59,8 @@ fn main() {
         }
 
         iteration_count += 1;
-        thread::sleep(Duration::from_millis(10));
+        // The sleep is not strictly necessary but can prevent CPU spinning in some cases
+        thread::sleep(Duration::from_millis(1));
     }
 
     let final_candidates: Vec<CandidateEntry> = scanner.path_to_node.iter()
