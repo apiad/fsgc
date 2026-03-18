@@ -1,15 +1,10 @@
-use dashmap::DashMap;
-use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::thread;
 use std::env;
 
 mod scanner;
-use scanner::{DirectoryNode, ScanSnapshot, Scanner, Signature}; // Import Signature from scanner module
+use scanner::{ScanSnapshot, Scanner, Signature}; // Import Signature from scanner module
 
 // Removed duplicate ScanSnapshot struct definition from here
 
