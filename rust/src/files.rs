@@ -1,9 +1,9 @@
 use crate::discovery::{Item, allocated, pinned};
-use std::ffi::CString;
+use std::ffi::{CStr, CString, OsString};
 use std::fs::{self, File, Metadata, Permissions};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -63,6 +63,22 @@ impl Root {
         self.file.try_clone()
     }
 
+    pub fn entry(&self, path: &Path) -> io::Result<File> {
+        let relative = path.strip_prefix(&self.path).map_err(io::Error::other)?;
+        if relative.as_os_str().is_empty() {
+            return self.directory();
+        }
+        let direct = open_entry(&self.file, relative);
+        if !matches!(&direct, Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG)) {
+            return direct;
+        }
+        let mut dir = self.directory()?;
+        for component in relative.components() {
+            dir = open_entry(&dir, Path::new(component.as_os_str()))?;
+        }
+        Ok(dir)
+    }
+
     pub fn parent(&self, path: &Path) -> io::Result<File> {
         let parent = path
             .parent()
@@ -115,13 +131,75 @@ pub fn name(path: &Path) -> &Path {
     Path::new(path.file_name().expect("item always has a filename"))
 }
 
-pub fn open_directory(dir: &File, name: &Path) -> io::Result<File> {
+pub fn open_entry(dir: &File, name: &Path) -> io::Result<File> {
     open_at(
         dir.as_raw_fd(),
         name,
-        libc::O_PATH | libc::O_DIRECTORY,
+        libc::O_PATH,
         NO_XDEV | NO_SYMLINKS | BENEATH,
     )
+}
+
+// A directory cookie lets the scan release its descriptors while visiting deep children.
+pub struct Entries(*mut libc::DIR);
+
+impl Entries {
+    pub fn open(dir: &File, offset: libc::c_long) -> io::Result<Self> {
+        let open = |flags| open_at(dir.as_raw_fd(), Path::new("."), flags, NO_XDEV | BENEATH);
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+        let file = open(flags | libc::O_NOATIME).or_else(|e| {
+            if e.raw_os_error() == Some(libc::EPERM) {
+                open(flags)
+            } else {
+                Err(e)
+            }
+        })?;
+        let stream = unsafe { libc::fdopendir(file.as_raw_fd()) };
+        if stream.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        std::mem::forget(file);
+        if offset != 0 {
+            unsafe { libc::seekdir(stream, offset) };
+        }
+        Ok(Self(stream))
+    }
+
+    pub fn next(&mut self) -> io::Result<Option<OsString>> {
+        loop {
+            let name = unsafe {
+                *libc::__errno_location() = 0;
+                let entry = libc::readdir(self.0);
+                if entry.is_null() {
+                    let e = io::Error::last_os_error();
+                    return if e.raw_os_error() == Some(0) {
+                        Ok(None)
+                    } else {
+                        Err(e)
+                    };
+                }
+                CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes()
+            };
+            if name != b"." && name != b".." {
+                return Ok(Some(OsString::from_vec(name.to_vec())));
+            }
+        }
+    }
+
+    pub fn offset(&self) -> io::Result<libc::c_long> {
+        let offset = unsafe { libc::telldir(self.0) };
+        if offset == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(offset)
+        }
+    }
+}
+
+impl Drop for Entries {
+    fn drop(&mut self) {
+        unsafe { libc::closedir(self.0) };
+    }
 }
 
 pub fn open_regular(parent: &File, name: &Path, write: bool) -> io::Result<File> {

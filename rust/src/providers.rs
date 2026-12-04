@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::fs::Metadata;
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const PY_LIMIT: u64 = 2 * 1024 * 1024;
@@ -237,40 +237,111 @@ pub fn inspect(
     })
 }
 
-fn git_local(path: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("/usr/bin/timeout")
+const GIT_METADATA_LIMIT: u64 = 4 * 1024 * 1024;
+
+fn git_text(root: &Root, path: &Path) -> io::Result<String> {
+    let dir = root.parent(path)?;
+    let file = files::open_regular(&dir, files::name(path), false)?;
+    String::from_utf8(files::bytes(&file, GIT_METADATA_LIMIT)?).map_err(io::Error::other)
+}
+
+fn git_path(root: &Root, base: &Path, name: &str) -> Option<PathBuf> {
+    let mut result = PathBuf::new();
+    for component in base.join(name).components() {
+        match component {
+            Component::ParentDir => {
+                result.pop();
+            }
+            other => result.push(other.as_os_str()),
+        }
+    }
+    root.entry(&result)
+        .ok()?
+        .metadata()
+        .ok()?
+        .is_dir()
+        .then_some(result)
+}
+
+fn git_dirs(root: &Root, path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dotgit = path.join(".git");
+    let gitdir = if root.entry(&dotgit).ok()?.metadata().ok()?.is_dir() {
+        dotgit
+    } else {
+        let pointer = git_text(root, &dotgit).ok()?;
+        git_path(root, path, pointer.trim().strip_prefix("gitdir: ")?)?
+    };
+    let common = match git_text(root, &gitdir.join("commondir")) {
+        Ok(pointer) => git_path(root, &gitdir, pointer.trim())?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => gitdir.clone(),
+        Err(_) => return None,
+    };
+    Some((gitdir, common))
+}
+
+pub fn github_head_age(root: &Root, path: &Path, now: i64) -> Option<i64> {
+    let (gitdir, _) = git_dirs(root, path)?;
+    let meta = root.entry(&gitdir.join("HEAD")).ok()?.metadata().ok()?;
+    meta.is_file()
+        .then(|| now.saturating_sub(meta.mtime()) / 86400)
+}
+
+fn git_origin(config: &str) -> Option<String> {
+    let mut child = Command::new("/usr/bin/timeout")
         .env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["-k", "1", "2", "/usr/bin/git", "-C"])
-        .arg(path)
-        .args(args)
+        .current_dir("/")
+        .args([
+            "-k",
+            "1",
+            "2",
+            "/usr/bin/git",
+            "config",
+            "--file",
+            "-",
+            "--no-includes",
+            "--get",
+            "remote.origin.url",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    output
-        .status
-        .success()
+    let written = child.stdin.take()?.write_all(config.as_bytes());
+    let output = child.wait_with_output().ok()?;
+    (written.is_ok() && output.status.success())
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-pub fn github_evidence(path: &Path, budget: &mut usize) -> String {
+fn git_commit(root: &Root, common: &Path, branch: &str) -> Option<String> {
+    let commit = match git_text(root, &common.join(branch)) {
+        Ok(loose) => loose.trim().to_owned(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let packed = git_text(root, &common.join("packed-refs")).ok()?;
+            packed.lines().find_map(|line| {
+                let (commit, name) = line.split_once(' ')?;
+                (name == branch).then_some(commit.to_owned())
+            })?
+        }
+        Err(_) => return None,
+    };
+    (matches!(commit.len(), 40 | 64) && commit.bytes().all(|c| c.is_ascii_hexdigit()))
+        .then_some(commit)
+}
+
+pub fn github_evidence(root: &Root, path: &Path, budget: &mut usize) -> String {
     const UNKNOWN: &str = "worktree changes (including ignored entries), local objects and metadata recovery unverified";
     let unavailable = |reason: &str| format!("{reason}; {UNKNOWN}");
     if *budget == 0 {
         return unavailable("remote proof disabled or probe budget exhausted");
     }
-    let Some(origin) = git_local(
-        path,
-        &[
-            "config",
-            "--local",
-            "--no-includes",
-            "--get",
-            "remote.origin.url",
-        ],
-    ) else {
+    let Some((gitdir, common)) = git_dirs(root, path) else {
+        return unavailable("Git metadata missing, unsupported or outside scan scope");
+    };
+    let Some(origin) = git_text(root, &common.join("config"))
+        .ok()
+        .and_then(|config| git_origin(&config))
+    else {
         return unavailable("origin unknown");
     };
     let Some(repo) = origin
@@ -295,13 +366,16 @@ pub fn github_evidence(path: &Path, budget: &mut usize) -> String {
     {
         return unavailable("unsupported GitHub origin path");
     }
-    let Some(branch) = git_local(path, &["symbolic-ref", "-q", "HEAD"]) else {
+    let Some(head) = git_text(root, &gitdir.join("HEAD")).ok() else {
+        return unavailable("detached or unknown HEAD");
+    };
+    let Some(branch) = head.trim().strip_prefix("ref: ") else {
         return unavailable("detached or unknown HEAD");
     };
     if !branch.starts_with("refs/heads/") || !branch.split('/').all(allowed) {
         return unavailable("unsupported branch name");
     }
-    let Some(commit) = git_local(path, &["rev-parse", "--verify", "HEAD"]) else {
+    let Some(commit) = git_commit(root, &common, branch) else {
         return unavailable("HEAD commit unknown");
     };
     *budget -= 1;
@@ -323,7 +397,7 @@ pub fn github_evidence(path: &Path, budget: &mut usize) -> String {
             "--refs",
             "--exit-code",
             &url,
-            &branch,
+            branch,
         ])
         .stderr(Stdio::null())
         .output();

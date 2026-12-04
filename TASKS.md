@@ -28,6 +28,8 @@ Put done tasks into the Archive.
 
 ## Archive
 
+- [x] Complete the Rust discovery and ranking stage for PR #2. See `plans/rust-product-protocol.md`.
+
 - [x] Implement the Rust streaming discovery and recovery-verified pressure protocol. See #1 and `plans/rust-product-protocol.md`.
 
 - [x] **Behavioral abandonment heuristics.** Parallel `behaviors.yaml` catalog (Stale Code Project / Old Download / Forgotten Archive / Old Large ML Weights). REVIEW section in proposal, typed-`yes` confirmation gate, `review: true` JSONL journal flag, trail roundtrip for stale_dir matches. Spec: `plans/abandonment-heuristics-design.md`. (2026-06-08)

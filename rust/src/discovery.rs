@@ -1,10 +1,15 @@
 use crate::files::{self, Root};
 use globset::{GlobBuilder, GlobMatcher};
 use serde::Deserialize;
-use std::fs::{self, File, Metadata, ReadDir};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
+use std::fs::{self, File, Metadata};
 use std::io;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
 
 const DAY: i64 = 86_400;
 const LARGE: u64 = 500 * 1024 * 1024;
@@ -30,6 +35,7 @@ pub struct Item {
     pub tier: Tier,
     pub kind: Kind,
     pub blocks: u64,
+    pub use_known: bool,
     pub atime: i64,
     pub mtime: i64,
     pub pinned: bool,
@@ -47,7 +53,7 @@ impl Item {
             Kind::Crate { .. } => 60,
             Kind::Review(_) => return Err("provider has no eviction proof"),
         };
-        if self.atime <= 0 || self.mtime <= 0 {
+        if !self.use_known {
             return Err("use recency unknown");
         }
         if now.saturating_sub(self.atime.max(self.mtime)) < days * DAY {
@@ -59,7 +65,7 @@ impl Item {
     pub fn rank(&self, now: i64) -> (Tier, bool, std::cmp::Reverse<u64>, i64) {
         let recent = self.atime.max(self.mtime);
         // Missing timestamps rank with recent items, even if the other clock is old.
-        let age = if self.atime <= 0 || self.mtime <= 0 {
+        let age = if !self.use_known {
             0
         } else {
             now.saturating_sub(recent).clamp(0, 180 * DAY) as u64
@@ -69,7 +75,7 @@ impl Item {
             self.tier,
             self.pinned,
             std::cmp::Reverse(self.blocks.saturating_mul(weight)),
-            recent,
+            if self.use_known { recent } else { i64::MAX },
         )
     }
 
@@ -96,7 +102,14 @@ struct Signature {
     sentinels: Vec<String>,
 }
 
-pub struct Signatures(Vec<(GlobMatcher, Tier, Signature)>);
+struct Rule {
+    pattern: GlobMatcher,
+    tier: Tier,
+    signature: Signature,
+    wildcards: Vec<GlobMatcher>,
+}
+
+pub struct Signatures(Vec<Rule>);
 
 impl Signatures {
     pub fn shipped() -> Self {
@@ -113,28 +126,52 @@ impl Signatures {
                     } else {
                         Tier::Local
                     };
-                    (glob, tier, sig)
+                    let wildcards = sig
+                        .sentinels
+                        .iter()
+                        .filter(|s| s.contains('*'))
+                        .map(|s| matcher(s))
+                        .collect();
+                    Rule {
+                        pattern: glob,
+                        tier,
+                        signature: sig,
+                        wildcards,
+                    }
                 })
                 .collect(),
         )
     }
 
-    fn classify(&self, path: &Path, on_disk: &Path) -> Option<(Tier, Kind)> {
-        self.0.iter().find_map(|(glob, tier, sig)| {
-            if !glob.is_match(path.strip_prefix("/").unwrap_or(path)) {
+    fn classify(&self, path: &Path, file: &File, witness: Option<&OsStr>) -> Option<(Tier, Kind)> {
+        self.0.iter().find_map(|rule| {
+            if !rule
+                .pattern
+                .is_match(path.strip_prefix("/").unwrap_or(path))
+            {
                 return None;
             }
-            if !sig.sentinels.is_empty() {
-                let sentinels: Vec<_> = sig.sentinels.iter().map(|s| matcher(s)).collect();
-                if !fs::read_dir(on_disk).ok()?.flatten().any(|entry| {
-                    sentinels
+            let sig = &rule.signature;
+            let matched = if let Some(name) = witness {
+                rule.wildcards.iter().any(|glob| glob.is_match(name))
+            } else {
+                sig.sentinels.is_empty()
+                    || sig
+                        .sentinels
                         .iter()
-                        .any(|glob| glob.is_match(entry.file_name()))
-                }) {
-                    return None;
-                }
-            }
-            Some((*tier, Kind::Review(sig.name.clone())))
+                        .filter(|s| !s.contains('*'))
+                        .any(|s| files::open_entry(file, Path::new(s)).is_ok())
+            };
+            matched.then(|| (rule.tier, Kind::Review(sig.name.clone())))
+        })
+    }
+
+    fn needs_witness(&self, path: &Path) -> bool {
+        self.0.iter().any(|rule| {
+            !rule.wildcards.is_empty()
+                && rule
+                    .pattern
+                    .is_match(path.strip_prefix("/").unwrap_or(path))
         })
     }
 }
@@ -184,14 +221,14 @@ fn crate_archive(path: &Path) -> Option<Kind> {
 
 fn classify(
     path: &Path,
-    on_disk: &Path,
+    file: &File,
     meta: &Metadata,
     sigs: &Signatures,
     now: i64,
 ) -> Option<(Tier, Kind)> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if meta.is_dir() {
-        if let Ok(git) = fs::symlink_metadata(on_disk.join(".git"))
+        if let Ok(git) = files::open_entry(file, Path::new(".git")).and_then(|git| git.metadata())
             && (git.is_dir() || git.is_file())
         {
             let label = if git.is_file() {
@@ -201,7 +238,7 @@ fn classify(
             };
             return Some((Tier::GitHub, Kind::Review(label.into())));
         }
-        return sigs.classify(path, on_disk);
+        return sigs.classify(path, file, None);
     }
     if !meta.is_file() {
         return None;
@@ -256,7 +293,7 @@ fn classify(
     {
         return Some((Tier::Downloads, Kind::Review("Old archive".into())));
     }
-    sigs.classify(path, on_disk)
+    sigs.classify(path, file, None)
 }
 
 pub fn pinned(path: &Path) -> bool {
@@ -278,124 +315,478 @@ pub fn allocated(meta: &Metadata) -> u64 {
     }
 }
 
+const OPEN_DEPTH: usize = 16;
+const MAX_HINT_BYTES: u64 = 64 * 1024;
+const MAX_HINTS: usize = 128;
+const MAX_RANKED: usize = 16_384;
+const MAX_SHARED: usize = 16_384;
+const SEEDS: &[&str] = &[
+    "__pycache__",
+    "target",
+    "build",
+    "dist",
+    "node_modules",
+    ".venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".cargo/registry/cache/index.crates.io-1949cf8c6b5b557f",
+    ".cargo/registry/cache/index.crates.io-6f17d22bba15001f",
+    ".cargo/registry/cache/github.com-1ecc6299db9ec823",
+    ".cargo/registry",
+    ".npm",
+    ".cache/pip",
+    ".cache/uv",
+    ".cache/go-build",
+    ".cache/huggingface",
+    ".cache/torch",
+    ".local/share/Trash/files",
+    "Downloads",
+];
+
 struct Frame {
-    path: PathBuf,
-    dir: File,
-    entries: ReadDir,
-    item: Option<Item>,
+    cursor: Option<(File, files::Entries)>,
+    offset: libc::c_long,
+    meta: Metadata,
+    measured: Option<usize>,
     blocks: u64,
     pinned: bool,
+    needs_witness: bool,
 }
 
-fn item(
-    path: PathBuf,
-    disk: &Path,
-    meta: &Metadata,
-    sigs: &Signatures,
-    now: i64,
-    pinned: bool,
-) -> Option<Item> {
-    let (tier, kind) = classify(&path, disk, meta, sigs, now)?;
-    Some(Item {
-        path,
-        tier,
-        kind,
-        blocks: allocated(meta),
-        atime: meta.atime(),
-        mtime: meta.mtime(),
-        pinned,
-        inode: meta.ino(),
-        change: (meta.ctime(), meta.ctime_nsec()),
-    })
+struct Shared {
+    ancestor: PathBuf,
+    seen: u64,
+    links: u64,
+    blocks: u64,
+    change: (i64, i64),
+    consistent: bool,
 }
 
-fn directory(
-    path: PathBuf,
-    dir: File,
-    sigs: &Signatures,
+impl Shared {
+    fn observe(&mut self, path: &Path, meta: &Metadata, pinned: bool) {
+        while !path.starts_with(&self.ancestor) {
+            self.ancestor.pop();
+        }
+        self.seen += 1;
+        self.consistent &= !pinned
+            && self.links == meta.nlink()
+            && self.blocks == meta.blocks()
+            && self.change == (meta.ctime(), meta.ctime_nsec());
+    }
+}
+
+pub struct Scan {
+    pub items: Vec<Item>,
+    pub candidates: usize,
+    pub skipped: usize,
+    pub mounts: usize,
+    pub unranked: usize,
+    pub shared_limit: bool,
+    pub hints_rejected: usize,
+    pub hints_limited: bool,
+}
+
+struct Discovery<'a> {
+    root: &'a Root,
+    sigs: Signatures,
     now: i64,
-    inherited_pin: bool,
-) -> io::Result<Frame> {
-    let disk = files::fd_path(&dir);
-    let pinned = inherited_pin
-        || match fs::symlink_metadata(disk.join(".fsgc-pin")) {
-            Ok(_) => true,
-            Err(e) => e.kind() != io::ErrorKind::NotFound,
+    records_access: bool,
+    announced: HashMap<PathBuf, (u64, (i64, i64), Tier, String)>,
+    shared: HashMap<u64, Shared>,
+    scan: Scan,
+}
+
+impl Discovery<'_> {
+    fn item(&self, path: &Path, meta: &Metadata, pinned: bool, class: (Tier, Kind)) -> Item {
+        Item {
+            path: path.into(),
+            tier: class.0,
+            kind: class.1,
+            blocks: allocated(meta),
+            atime: meta.atime(),
+            mtime: meta.mtime(),
+            pinned,
+            use_known: self.records_access
+                && meta.atime() > 0
+                && meta.mtime() > 0
+                && meta.atime() <= self.now
+                && meta.mtime() <= self.now,
+            inode: meta.ino(),
+            change: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+
+    fn announce(
+        &mut self,
+        item: Item,
+        candidate: &mut impl FnMut(&Item) -> io::Result<()>,
+    ) -> io::Result<Option<usize>> {
+        let prior = self.announced.remove(&item.path);
+        if !matches!(prior, Some((ino, change, tier, label))
+            if ino == item.inode && change == item.change && tier == item.tier && label == item.label())
+        {
+            candidate(&item)?;
+        }
+        self.scan.candidates += 1;
+        if self.scan.items.len() == MAX_RANKED {
+            self.scan.unranked += 1;
+            return Ok(None);
+        }
+        let index = self.scan.items.len();
+        self.scan.items.push(item);
+        Ok(Some(index))
+    }
+
+    fn preview(
+        &mut self,
+        path: &Path,
+        file: &File,
+        meta: &Metadata,
+        candidate: &mut impl FnMut(&Item) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.announced.contains_key(path) {
+            return Ok(());
+        }
+        if let Some(class) = classify(path, file, meta, &self.sigs, self.now) {
+            let item = self.item(path, meta, pinned(path), class);
+            candidate(&item)?;
+            self.announced.insert(
+                path.into(),
+                (item.inode, item.change, item.tier, item.label().into()),
+            );
+        }
+        Ok(())
+    }
+
+    fn prioritize(
+        &mut self,
+        hints: Option<&Path>,
+        candidate: &mut impl FnMut(&Item) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Some(hints) = hints {
+            // Nonblocking open prevents a FIFO supplied as a hints file from stalling discovery.
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(hints)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("hints must be a regular file"));
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_HINT_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_HINT_BYTES {
+                self.scan.hints_limited = true;
+                bytes.truncate(MAX_HINT_BYTES as usize);
+                bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+            }
+            for (index, line) in bytes
+                .strip_suffix(b"\n")
+                .unwrap_or(&bytes)
+                .split(|b| *b == b'\n')
+                .filter(|line| !line.is_empty())
+                .enumerate()
+            {
+                if index == MAX_HINTS {
+                    self.scan.hints_limited = true;
+                    break;
+                }
+                let relative = Path::new(OsStr::from_bytes(line));
+                if line.is_empty()
+                    || !relative
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(n) if n != ".git"))
+                {
+                    self.scan.hints_rejected += 1;
+                    continue;
+                }
+                let path = self.root.path.join(relative);
+                let Ok((meta, file)) = self
+                    .root
+                    .entry(&path)
+                    .and_then(|file| Ok((file.metadata()?, file)))
+                else {
+                    self.scan.hints_rejected += 1;
+                    continue;
+                };
+                self.preview(&path, &file, &meta, candidate)?;
+                if meta.is_dir() {
+                    self.preview_children(&path, &file, candidate)?;
+                }
+            }
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.starts_with(&self.root.path) && p != &self.root.path);
+        for base in std::iter::once(&self.root.path).chain(home.iter()) {
+            for seed in SEEDS {
+                let path = base.join(seed);
+                let Ok(file) = self.root.entry(&path) else {
+                    continue;
+                };
+                let Ok(meta) = file.metadata() else { continue };
+                if meta.is_dir() {
+                    self.preview(&path, &file, &meta, candidate)?;
+                    self.preview_children(&path, &file, candidate)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn preview_children(
+        &mut self,
+        path: &Path,
+        dir: &File,
+        candidate: &mut impl FnMut(&Item) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Ok(mut entries) = files::Entries::open(dir, 0) {
+            for _ in 0..32 {
+                let Ok(Some(name)) = entries.next() else {
+                    break;
+                };
+                if name == ".git" {
+                    continue;
+                }
+                let Ok(file) = files::open_entry(dir, Path::new(&name)) else {
+                    continue;
+                };
+                if let Ok(meta) = file.metadata() {
+                    self.preview(&path.join(name), &file, &meta, candidate)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn frame(
+        &mut self,
+        path: &Path,
+        dir: File,
+        meta: Metadata,
+        inherited_pin: bool,
+        candidate: &mut impl FnMut(&Item) -> io::Result<()>,
+    ) -> io::Result<Frame> {
+        let pinned = inherited_pin
+            || match files::open_entry(&dir, Path::new(".fsgc-pin")) {
+                Ok(_) => true,
+                Err(e) => e.kind() != io::ErrorKind::NotFound,
+            };
+        let class = classify(path, &dir, &meta, &self.sigs, self.now);
+        let needs_witness = class.is_none() && self.sigs.needs_witness(path);
+        let measured = class
+            .map(|class| self.announce(self.item(path, &meta, pinned, class), candidate))
+            .transpose()?
+            .flatten();
+        let cursor = match files::Entries::open(&dir, 0) {
+            Ok(entries) => Some((dir, entries)),
+            Err(_) => {
+                self.scan.skipped += 1;
+                None
+            }
         };
-    Ok(Frame {
-        entries: fs::read_dir(&disk)?,
-        item: item(path.clone(), &disk, &dir.metadata()?, sigs, now, pinned),
-        path,
-        dir,
-        blocks: 0,
-        pinned,
-    })
+        Ok(Frame {
+            cursor,
+            offset: 0,
+            meta,
+            measured,
+            blocks: 0,
+            pinned,
+            needs_witness,
+        })
+    }
+
+    fn record_shared(&mut self, path: &Path, meta: &Metadata, pinned: bool) {
+        if let Some(shared) = self.shared.get_mut(&meta.ino()) {
+            shared.observe(path, meta, pinned);
+        } else if self.shared.len() < MAX_SHARED {
+            self.shared.insert(
+                meta.ino(),
+                Shared {
+                    ancestor: path.parent().unwrap().into(),
+                    seen: 1,
+                    links: meta.nlink(),
+                    blocks: meta.blocks(),
+                    change: (meta.ctime(), meta.ctime_nsec()),
+                    consistent: !pinned,
+                },
+            );
+        } else {
+            self.scan.shared_limit = true;
+        }
+    }
+
+    fn credit_shared(&mut self) {
+        let indices: HashMap<_, _> = self
+            .scan
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !item.pinned)
+            .map(|(index, item)| (item.path.clone(), index))
+            .collect();
+        for shared in self.shared.values() {
+            if shared.consistent && shared.seen == shared.links {
+                for path in shared.ancestor.ancestors() {
+                    if let Some(&index) = indices.get(path) {
+                        let item = &mut self.scan.items[index];
+                        item.blocks = item
+                            .blocks
+                            .saturating_add(shared.blocks.saturating_mul(512));
+                    }
+                }
+            }
+        }
+    }
 }
 
-// A stack of anchored directory iterators bounds the traversal frontier by depth, not width.
 pub fn walk(
     root: &Root,
     now: i64,
-    mut candidate: impl FnMut(&Item),
-    mut measured: impl FnMut(Item),
-) -> io::Result<usize> {
-    let sigs = Signatures::shipped();
-    let mut skipped = 0;
+    hints: Option<&Path>,
+    mut candidate: impl FnMut(&Item) -> io::Result<()>,
+) -> io::Result<Scan> {
+    let mut discovery = Discovery {
+        root,
+        sigs: Signatures::shipped(),
+        now,
+        records_access: root.records_access()?,
+        announced: HashMap::new(),
+        shared: HashMap::new(),
+        scan: Scan {
+            items: Vec::new(),
+            candidates: 0,
+            skipped: 0,
+            mounts: 0,
+            unranked: 0,
+            shared_limit: false,
+            hints_rejected: 0,
+            hints_limited: false,
+        },
+    };
+    discovery.prioritize(hints, &mut candidate)?;
     let dir = root.directory()?;
-    let dev = dir.metadata()?.dev();
-    let first = directory(root.path.clone(), dir, &sigs, now, pinned(&root.path))?;
-    if let Some(item) = &first.item {
-        candidate(item);
-    }
-    let mut stack = vec![first];
+    let mut path = root.path.clone();
+    let mut stack = vec![discovery.frame(
+        &path,
+        dir.try_clone()?,
+        dir.metadata()?,
+        pinned(&path),
+        &mut candidate,
+    )?];
+    let mut open = usize::from(stack[0].cursor.is_some());
     while let Some(frame) = stack.last_mut() {
-        let Some(entry) = frame.entries.next() else {
-            let frame = stack.pop().unwrap();
-            if let Some(mut item) = frame.item {
-                item.blocks = frame.blocks;
-                measured(item);
+        if frame.cursor.is_none() && frame.offset != 0 {
+            let resumed = root.entry(&path).and_then(|dir| {
+                let meta = dir.metadata()?;
+                if !files::same_inode(&meta, &frame.meta) {
+                    return Err(io::Error::other("directory moved during scan"));
+                }
+                let entries = files::Entries::open(&dir, frame.offset)?;
+                Ok((dir, entries))
+            });
+            frame.offset = 0;
+            match resumed {
+                Ok(cursor) => {
+                    frame.cursor = Some(cursor);
+                    open += 1;
+                }
+                Err(_) => discovery.scan.skipped += 1,
             }
-            if let Some(parent) = stack.last_mut() {
-                parent.blocks = parent.blocks.saturating_add(frame.blocks);
+        }
+        let next = frame
+            .cursor
+            .as_mut()
+            .map_or(Ok(None), |(_, entries)| entries.next());
+        let name = match next {
+            Ok(Some(name)) => name,
+            end => {
+                discovery.scan.skipped += usize::from(end.is_err());
+                let frame = stack.pop().unwrap();
+                open -= usize::from(frame.cursor.is_some());
+                if let Some(index) = frame.measured {
+                    discovery.scan.items[index].blocks = frame.blocks;
+                }
+                if let Some(parent) = stack.last_mut() {
+                    if !frame.pinned {
+                        parent.blocks = parent.blocks.saturating_add(frame.blocks);
+                    }
+                    path.pop();
+                }
+                continue;
             }
-            continue;
         };
-        let Ok(entry) = entry else {
-            skipped += 1;
-            continue;
-        };
-        let name = entry.file_name();
         if name == ".git" {
             continue;
         }
-        let disk = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&disk) else {
-            skipped += 1;
-            continue;
-        };
-        if meta.dev() != dev || meta.is_symlink() {
-            continue;
-        }
-        let path = frame.path.join(&name);
-        if meta.is_dir() {
-            let child = files::open_directory(&frame.dir, Path::new(&name))
-                .and_then(|dir| directory(path, dir, &sigs, now, frame.pinned));
-            match child {
-                Ok(child) if stack.len() < 128 => {
-                    if let Some(item) = &child.item {
-                        candidate(item);
-                    }
-                    stack.push(child);
+        let (dir, entries) = frame.cursor.as_ref().unwrap();
+        let entry =
+            files::open_entry(dir, Path::new(&name)).and_then(|file| Ok((file.metadata()?, file)));
+        let (meta, file) = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                match e.raw_os_error() {
+                    Some(libc::EXDEV) => discovery.scan.mounts += 1,
+                    Some(libc::ELOOP) => (),
+                    _ => discovery.scan.skipped += 1,
                 }
-                _ => skipped += 1,
+                continue;
             }
-        } else {
-            frame.blocks = frame.blocks.saturating_add(allocated(&meta));
-            if let Some(item) = item(path, &disk, &meta, &sigs, now, frame.pinned) {
-                candidate(&item);
-                measured(item);
-            }
+        };
+        if frame.needs_witness
+            && let Some(class) = discovery.sigs.classify(&path, dir, Some(&name))
+        {
+            frame.measured = discovery.announce(
+                discovery.item(&path, &frame.meta, frame.pinned, class),
+                &mut candidate,
+            )?;
+            frame.needs_witness = false;
         }
+        path.push(&name);
+        if meta.is_dir() {
+            if open == OPEN_DEPTH {
+                // Continuing without a cookie would silently lose siblings.
+                frame.offset = entries.offset()?;
+                frame.cursor = None;
+                open -= 1;
+            }
+            let child = discovery.frame(&path, file, meta, frame.pinned, &mut candidate)?;
+            open += usize::from(child.cursor.is_some());
+            stack.push(child);
+            continue;
+        }
+        frame.blocks = frame.blocks.saturating_add(allocated(&meta));
+        if meta.is_file() && meta.nlink() > 1 {
+            discovery.record_shared(&path, &meta, frame.pinned);
+        }
+        if let Some(class) = classify(&path, &file, &meta, &discovery.sigs, now) {
+            discovery.announce(
+                discovery.item(&path, &meta, frame.pinned, class),
+                &mut candidate,
+            )?;
+        }
+        path.pop();
     }
-    Ok(skipped)
+    discovery.credit_shared();
+    Ok(discovery.scan)
+}
+
+// Claims represent disjoint paths. Ancestor claims replace earlier descendant claims.
+pub fn incremental(item: &Item, claims: &mut BTreeMap<PathBuf, u64>) -> u64 {
+    if item.pinned || item.path.ancestors().any(|path| claims.contains_key(path)) {
+        return 0;
+    }
+    let covered: Vec<_> = claims
+        .range(item.path.clone()..)
+        .take_while(|(path, _)| path.starts_with(&item.path))
+        .map(|(path, bytes)| (path.clone(), *bytes))
+        .collect();
+    let mut remaining = item.blocks;
+    for (path, bytes) in covered {
+        claims.remove(&path);
+        remaining = remaining.saturating_sub(bytes);
+    }
+    claims.insert(item.path.clone(), item.blocks);
+    remaining
 }

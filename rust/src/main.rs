@@ -8,6 +8,7 @@ mod providers;
 use clap::Parser;
 use discovery::{Item, Kind, Tier};
 use files::Root;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -17,6 +18,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 struct Args {
     #[arg(default_value = ".")]
     root: PathBuf,
+    /// Prior-run candidate paths, one scan-root-relative path per line
+    #[arg(long)]
+    hints: Option<PathBuf>,
     /// Evict verified inactive files only below the free-space target
     #[arg(long)]
     auto: bool,
@@ -37,19 +41,13 @@ fn print(line: std::fmt::Arguments<'_>) -> io::Result<()> {
     out.flush()
 }
 
-fn review_reason(item: &Item, now: i64, budget: &mut usize) -> String {
+fn review_reason(root: &Root, item: &Item, now: i64, budget: &mut usize) -> String {
     if item.pinned {
         return "pinned".into();
     }
     if item.tier == Tier::GitHub {
-        let age = std::fs::symlink_metadata(item.path.join(".git/HEAD"))
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| {
-                use std::os::unix::fs::MetadataExt;
-                now.saturating_sub(m.mtime()) / 86400
-            });
-        let evidence = providers::github_evidence(&item.path, budget);
+        let age = providers::github_head_age(root, &item.path, now);
+        let evidence = providers::github_evidence(root, &item.path, budget);
         return format!("HEAD age days={age:?}; {evidence}");
     }
     if item.tier == Tier::Downloads {
@@ -81,48 +79,26 @@ fn run(args: Args) -> io::Result<()> {
         initial < args.min_free_bytes
     ))?;
 
-    let mut items = Vec::new();
-    let mut output = Ok(());
-    let mut early_attempts = 0;
-    let mut early_proof = None;
-    let skipped = discovery::walk(
-        &root,
-        now,
-        |item| {
-            if output.is_err() {
-                return;
-            }
-            output = print(format_args!(
-                "candidate tier={:?} provider={:?} elapsed_us={} path={:?}",
-                item.tier,
-                item.label(),
-                start.elapsed().as_micros(),
-                item.path
-            ));
-            // Stream an early local proof, then finish the cheap walk before ranked verification.
-            if early_proof.is_none()
-                && early_attempts < 8
-                && matches!(item.kind, Kind::Bytecode)
-                && item.eligibility(now).is_ok()
-                && output.is_ok()
-            {
-                early_attempts += 1;
-                if let Ok(proof) = providers::inspect(&root, item, now, &mut 0, None) {
-                    output = print(format_args!(
-                        "verified bytes={} elapsed_us={} path={:?} proof={}",
-                        proof.bytes,
-                        start.elapsed().as_micros(),
-                        item.path,
-                        proof.detail
-                    ));
-                    early_proof = Some(item.path.clone());
-                }
-            }
-        },
-        |item| items.push(item),
-    )?;
-    output?;
-    items.sort_unstable_by(|a, b| {
+    let mut scan = discovery::walk(&root, now, args.hints.as_deref(), |item| {
+        print(format_args!(
+            "candidate tier={:?} provider={:?} elapsed_us={} path={:?}",
+            item.tier,
+            item.label(),
+            start.elapsed().as_micros(),
+            item.path
+        ))
+    })?;
+    print(format_args!(
+        "discovery candidates={} skipped={} mount_boundaries={} unranked={} shared_limit={} hints_rejected={} hints_limited={}",
+        scan.candidates,
+        scan.skipped,
+        scan.mounts,
+        scan.unranked,
+        scan.shared_limit,
+        scan.hints_rejected,
+        scan.hints_limited
+    ))?;
+    scan.items.sort_unstable_by(|a, b| {
         a.rank(now)
             .cmp(&b.rank(now))
             .then_with(|| a.path.cmp(&b.path))
@@ -134,37 +110,38 @@ fn run(args: Args) -> io::Result<()> {
         0
     };
     let mut evicted = 0;
-    for item in &items {
+    let mut claims = BTreeMap::new();
+    for item in &scan.items {
         let available = root.free()?;
         let pressure = available < args.min_free_bytes;
-        let evict_at = (writable && pressure).then_some(args.min_free_bytes);
-        let recency = if item.atime <= 0 || item.mtime <= 0 {
+        let selection = scan.unranked == 0;
+        let evict_at = (writable && pressure && selection).then_some(args.min_free_bytes);
+        let incremental = discovery::incremental(item, &mut claims);
+        let recency = if !item.use_known {
             "unknown".into()
         } else {
             format!("atime={},mtime={}", item.atime, item.mtime)
         };
         let report = |action: &str, detail: &str| {
             print(format_args!(
-                "{action} tier={:?} estimated_bytes={} use={} path={:?} reason={detail}",
+                "{action} tier={:?} estimated_bytes={} incremental_bytes={incremental} use={} path={:?} reason={detail}",
                 item.tier, item.blocks, recency, item.path
             ))
         };
         if matches!(item.kind, Kind::Review(_)) {
-            report("suggest", &review_reason(item, now, &mut budget))?;
+            report("suggest", &review_reason(&root, item, now, &mut budget))?;
             continue;
         }
         let proof = providers::inspect(&root, item, now, &mut budget, evict_at);
         match proof {
             Ok(proof) => {
-                if early_proof.as_ref() != Some(&item.path) {
-                    print(format_args!(
-                        "verified bytes={} elapsed_us={} path={:?} proof={}",
-                        proof.bytes,
-                        start.elapsed().as_micros(),
-                        item.path,
-                        proof.detail
-                    ))?;
-                }
+                print(format_args!(
+                    "verified bytes={} elapsed_us={} path={:?} proof={}",
+                    proof.bytes,
+                    start.elapsed().as_micros(),
+                    item.path,
+                    proof.detail
+                ))?;
                 if evict_at.is_some() {
                     evicted += 1;
                     let after = root.free()?;
@@ -173,7 +150,7 @@ fn run(args: Args) -> io::Result<()> {
                         &format!("{}; available_bytes_after={after}", proof.detail),
                     )?;
                 } else {
-                    let action = if args.dry_run && pressure {
+                    let action = if args.dry_run && pressure && selection {
                         "would-evict"
                     } else {
                         "suggest"
@@ -186,7 +163,9 @@ fn run(args: Args) -> io::Result<()> {
                             proof.bytes,
                             start.elapsed().as_micros(),
                             if action == "would-evict" {
-                                "; lease, pin and pressure checked again before eviction"
+                                "; eviction requires fresh pin and pressure checks and file leases"
+                            } else if !selection {
+                                "; ranked candidate limit reached, automatic selection disabled"
                             } else if args.auto {
                                 "; free-space target met"
                             } else {
@@ -202,8 +181,8 @@ fn run(args: Args) -> io::Result<()> {
     let available = root.free()?;
     print(format_args!(
         "summary candidates={} skipped={} evicted={evicted} available_bytes={available} elapsed_us={}",
-        items.len(),
-        skipped,
+        scan.candidates,
+        scan.skipped,
         start.elapsed().as_micros()
     ))
 }

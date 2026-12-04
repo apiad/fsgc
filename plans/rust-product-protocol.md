@@ -12,3 +12,12 @@ destructive operation while holding file leases. Preserve the Python package.
 - [x] Implement streaming discovery, ranking, provider proofs and pressure loop.
 - [x] Exercise regular filesystem trees with CLI tests and compare emitted
   latency with Python. Record provider gaps in the Rust guide.
+
+## Scan stage
+
+- [x] Prioritize promising roots and validate optional hints before the fresh,
+  mount-scoped streaming walk.
+- [x] Bound directory descriptors and accounting state, rank measured candidates,
+  and defer recovery proofs until after discovery.
+- [x] Add installed-CLI acceptance fixtures for streaming order, hints, tier and
+  age ranking, overlapping blocks, protections and same-device binds.
