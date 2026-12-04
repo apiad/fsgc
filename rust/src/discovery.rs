@@ -558,7 +558,7 @@ impl Discovery<'_> {
                 if line.is_empty()
                     || !relative
                         .components()
-                        .all(|c| matches!(c, Component::Normal(n) if n != ".git" && !n.as_bytes().starts_with(files::QUARANTINE.as_bytes())))
+                        .all(|c| matches!(c, Component::Normal(n) if n != ".git" && !files::recovery_name(n)))
                 {
                     self.scan.hints_rejected += 1;
                     continue;
@@ -608,7 +608,7 @@ impl Discovery<'_> {
                 let Ok(Some(name)) = entries.next() else {
                     break;
                 };
-                if name.as_bytes().starts_with(files::QUARANTINE.as_bytes()) {
+                if files::recovery_name(&name) {
                     continue;
                 }
                 if name == ".git" {
@@ -796,7 +796,7 @@ pub fn walk(
             quarantine(path.join(&name));
             continue;
         }
-        if name == ".git" {
+        if name == ".git" || files::recovery_name(&name) {
             continue;
         }
         let (dir, entries) = frame.cursor.as_ref().unwrap();

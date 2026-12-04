@@ -82,13 +82,14 @@ fn run(args: Args) -> io::Result<()> {
     } else {
         Root::open_no_symlinks(&args.root)?
     };
-    if root.path.components().any(|component| {
-        component
-            .as_os_str()
-            .as_encoded_bytes()
-            .starts_with(files::QUARANTINE.as_bytes())
-    }) {
-        return Err(io::Error::other("scan root is within a quarantine"));
+    if root
+        .path
+        .components()
+        .any(|component| files::recovery_name(component.as_os_str()))
+    {
+        return Err(io::Error::other(
+            "scan root is within a reserved recovery path",
+        ));
     }
     let policy = args.min_free_bytes.map_or(Policy::Percent, Policy::Bytes);
     let initial = root.space()?;

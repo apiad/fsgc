@@ -126,7 +126,8 @@ syncs an adjacent `.fsgc-cleanup-recipe-*` copy and removes that copy only
 after the quarantine removal is durable. A failed removal attempts to put
 the copy back under the recognized journal name; if that is unsafe or fails,
 look for the sibling recipe. Inspect orphaned receipts manually with the
-original parent and its audit. Do not remove any receipt during a run. Select a root containing the original parent for
+original parent and its audit. Scans skip these receipts. Keep them in place
+while a run is active. Select a root containing the original parent for
 recovery. If the filesystem is now healthy, an explicit byte override can
 enter the recovery path. Review the report before running eviction again.
 
