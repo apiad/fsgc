@@ -52,7 +52,7 @@ def contents(directory):
     return snapshot
 
 
-def run(cli, base, crash_library):
+def run(cli, base, crash_library, pointer_only=False):
     scope = base / "scope"
     scope.mkdir()
     main, linked = scope / "main", scope / "linked"
@@ -94,6 +94,26 @@ def run(cli, base, crash_library):
         discard()
 
     add()
+    pointer = linked / ".git"
+
+    def pointer_snapshot():
+        with os.fdopen(os.open(pointer, os.O_RDONLY | os.O_NOATIME), "rb") as file:
+            info = os.fstat(file.fileno())
+            return file.read(), info, info.st_atime_ns, info.st_mtime_ns, info.st_ctime_ns
+
+    for mode in (0o600, 0o400, 0o640, 0o700):
+        pointer.chmod(mode)
+        age(linked, metadata)
+        before = pointer_snapshot()
+        for options in (("--dry-run",), ()):
+            decision = scan(*options)
+            assert decision.startswith("suggest ") and "nonstandard Git pointer permissions" in decision, decision
+            assert pointer_snapshot() == before and metadata.is_dir(), decision
+    pointer.chmod(0o644)
+    age(linked, metadata)
+    if pointer_only:
+        return
+
     (metadata / "refs").mkdir(exist_ok=True)
     expected = contents(linked)
     age(linked, metadata)
@@ -200,6 +220,10 @@ def run(cli, base, crash_library):
     git("-C", restored, "fsck", "--full")
     assert not (restored / ".git/objects/info/alternates").exists()
     assert contents(restored) == expected
+    add()
+    assert stat.S_IMODE(pointer.stat().st_mode) == 0o644
+    assert contents(linked) == expected
+    discard()
     print(f"Restored {commit} from {URL}: {expected}", flush=True)
 
     readme = linked / "README"
@@ -263,5 +287,8 @@ def run(cli, base, crash_library):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="fsgc-github-") as directory:
-        crash_library = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else None
-        run(Path(sys.argv[1]).resolve(), Path(directory).resolve(), crash_library)
+        os.umask(0o022)
+        option = sys.argv[2] if len(sys.argv) > 2 else None
+        pointer_only = option == "--pointer-only"
+        crash_library = Path(option).resolve(strict=True) if option and not pointer_only else None
+        run(Path(sys.argv[1]).resolve(), Path(directory).resolve(), crash_library, pointer_only)

@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Refuse eviction of linked Git worktrees with nonstandard `.git` pointer modes and reject symlinks in Rust hints file paths without touching their access times.
+
 - Rust restart recovery explicitly reports when it preserves a quarantine with an invalid journal.
 - Preserve supported ownership and inode metadata during Rust eviction, retain selected bytecode sources for the run, and keep a durable recipe through quarantine cleanup.
 - Keep previews free of target atime changes on supported filesystems and eviction leases, and bound direct anonymous GitHub ref and pack requests.

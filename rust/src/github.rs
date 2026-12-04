@@ -84,6 +84,12 @@ fn census(dir: &File, relative: &Path, entries: &mut Census) -> io::Result<()> {
             meta.is_dir() || (meta.is_file() && meta.nlink() == 1),
             "symlink, special or hard-linked worktree entry",
         )?;
+        if path == Path::new(".git") {
+            require(
+                meta.is_file() && meta.mode() & 0o7777 == 0o644,
+                "nonstandard Git pointer permissions",
+            )?;
+        }
         require(owned(&meta), "foreign ownership or writable by other users")?;
         let local = CString::new(files::fd_path(dir).join(&name).as_os_str().as_bytes())?;
         require(
@@ -819,7 +825,9 @@ mod tests {
             fs::write(dir.join("tool"), b"plain data")?;
             fs::set_permissions(dir.join("tool"), fs::Permissions::from_mode(0o755))?;
         }
-        fs::write(local.join(".git"), b"registration")?;
+        let pointer = local.join(".git");
+        fs::write(&pointer, b"registration")?;
+        fs::set_permissions(pointer, fs::Permissions::from_mode(0o644))?;
         let restored = Root::open(restored)?;
         compare(&root, &local, &restored, &inspect_tree(&root, &local)?)?;
         symlink("tool", local.join("link"))?;

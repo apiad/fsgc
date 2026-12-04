@@ -8,7 +8,6 @@ use std::io;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 const DAY: i64 = 86_400;
@@ -528,14 +527,7 @@ impl Discovery<'_> {
         candidate: &mut impl FnMut(&Item) -> io::Result<()>,
     ) -> io::Result<()> {
         if let Some(hints) = hints {
-            // Nonblocking open prevents a FIFO supplied as a hints file from stalling discovery.
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK | libc::O_NOATIME)
-                .open(hints)?;
-            if !file.metadata()?.is_file() {
-                return Err(io::Error::other("hints must be a regular file"));
-            }
+            let file = files::open_hints(hints)?;
             let mut bytes = Vec::new();
             file.take(MAX_HINT_BYTES + 1).read_to_end(&mut bytes)?;
             if bytes.len() as u64 > MAX_HINT_BYTES {

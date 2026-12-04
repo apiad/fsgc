@@ -43,6 +43,20 @@ fn open_at(dir: RawFd, path: &Path, flags: i32, resolve: u64) -> io::Result<File
     }
 }
 
+pub fn open_hints(path: &Path) -> io::Result<File> {
+    // Nonblocking open prevents a FIFO from stalling discovery.
+    let file = open_at(
+        libc::AT_FDCWD,
+        path,
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOATIME,
+        NO_SYMLINKS,
+    )?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("hints must be a regular file"));
+    }
+    Ok(file)
+}
+
 pub struct Root {
     pub path: PathBuf,
     file: File,

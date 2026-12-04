@@ -336,6 +336,36 @@ def git_scope(cli, base, variant):
         assert (linked / "link").lstat().st_atime_ns == OLD * 10**9
 
 
+def hints_symlink(cli, base, ancestor):
+    scope = base / "scope"
+    ordinary = scope / "ordinary"
+    ordinary.mkdir(parents=True)
+    target = ordinary / "previous.paths"
+    target.write_text("ordinary\n")
+    component = ordinary if ancestor else target
+    retained = component.with_name(component.name + ".retained")
+    retained_target = retained / target.name if ancestor else retained
+    for extra in ([], ["--auto", "--dry-run", "--remote-probes", "0"]):
+        stamp(target, OLD, OLD)
+        for supplied in (target, target.relative_to(base)):
+            run = subprocess.run([cli, scope, "--hints", supplied, *extra],
+                                 cwd=base, capture_output=True, text=True, timeout=15)
+            run.check_returncode()
+            assert target.stat().st_atime_ns == OLD * 10**9
+        component.rename(retained)
+        component.symlink_to(retained.name)
+        os.utime(component, (OLD, OLD), follow_symlinks=False)
+        before = (component.lstat().st_atime_ns, retained_target.stat().st_atime_ns)
+        for supplied in (target, target.relative_to(base)):
+            run = subprocess.run([cli, scope, "--hints", supplied, *extra],
+                                 cwd=base, capture_output=True, text=True, timeout=15)
+            after = (component.lstat().st_atime_ns, retained_target.stat().st_atime_ns)
+            assert after == before, run
+            assert run.returncode != 0 and "Too many levels of symbolic links" in run.stderr, run
+        component.unlink()
+        retained.rename(component)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("cli", type=Path)
@@ -350,6 +380,8 @@ def main():
                   for mode in ("extra", "rmdir", "intent", "pre-intent", "race")})
     cases.update({f"git-{mode}": lambda cli, base, mode=mode: git_scope(cli, base, mode)
                   for mode in ("flags", "gid", "scratch", "symlink", "transport-budget")})
+    cases.update({"hints-final-symlink": lambda cli, base: hints_symlink(cli, base, False),
+                  "hints-ancestor-symlink": lambda cli, base: hints_symlink(cli, base, True)})
     for key in args.cases or cases:
         with tempfile.TemporaryDirectory(prefix=f"fsgc-{key}-") as tmp:
             cases[key](args.cli.resolve(), Path(tmp))

@@ -313,7 +313,8 @@ configuration, repository-local ignore rules, tracked `.gitignore` or
 extensions other than the ordinary v2 index and its rebuildable tree cache,
 nested repositories, mount crossings, symlinks, hard links, extended attributes,
 non-default inode flags or project metadata, foreign UID or GID, nonstandard
-registration modes and special files yield suggestions. Standalone metadata can contain unique
+registration modes, a linked checkout’s `.git` pointer mode other than `0644`,
+and special files yield suggestions. Standalone metadata can contain unique
 objects even at a public branch tip. This provider never removes it. Proof Git
 commands use isolated configuration, no repository hooks, and anonymous
 HTTPS. The only command against the original Git repository is normal
@@ -358,7 +359,11 @@ anon_git init --template= "$restored" &&
 If GitHub no longer serves the commit, the retained main repository can still
 recreate the linked checkout with `git worktree add PATH BRANCH` if its
 preserved branch still points to the desired commit. The old worktree
-registration and index timestamps are recreated by Git.
+registration and index timestamps are recreated by Git. Run recovery commands
+with `umask 022` and ordinary Git permissions to recreate files and directories
+with standard modes. In particular, run `git worktree add` with that umask to
+recreate the `.git` pointer with mode `0644`. A tighter umask may create a
+more restrictive pointer and registration.
 
 To build and test an installed release CLI on a disposable real GitHub
 checkout, run from the repository root:
@@ -515,7 +520,9 @@ Rust makes a bounded preliminary pass over known cache and build paths near
 ROOT and, when it is below ROOT, the current user's home. Use
 `fsgc ROOT --hints previous.paths` to preview prior paths first. Put one path
 relative to ROOT per line in priority order, using the filesystem's path
-bytes. The hints file must be a regular file readable with `O_NOATIME`.
+bytes. Pass the hints file using an absolute path or a path relative to the
+current directory. It must be a regular file readable with `O_NOATIME`, and
+every component of its path must resolve without following symlinks.
 Filenames with newlines cannot be expressed in this file. Supply this
 list from a prior run or choose promising directories manually. The CLI
 accepts up to 128 hints from the first 64 KiB, checks each path within the
