@@ -273,6 +273,19 @@ def quarantine(cli, base, variant):
         assert pyc.exists() and not journal.parent.exists()
 
 
+def cleanup_receipt(cli, base):
+    scope = base / "scope"
+    receipt = scope / "Downloads" / ".fsgc-cleanup-recipe-orphan"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text("recovery recipe fixture\n")
+    stamp(receipt, OLD, OLD)
+    hints = base / "paths"
+    hints.write_text(f"{receipt.relative_to(scope)}\n")
+    result = scan(cli, scope, "--dry-run", "--download-min-bytes", "1", "--hints", hints)
+    result.check_returncode()
+    assert str(receipt) not in result.stdout and "hints_rejected=1" in result.stdout, result
+
+
 def git_scope(cli, base, variant):
     scope = base / "scope"
     main, linked = scope / "main", scope / "linked"
@@ -330,7 +343,7 @@ def main():
     args = parser.parse_args()
     cases = {"flags": flags, "gid": gid, "foreign": foreign_directory,
              "contention": preview_contention, "precommit-flags": precommit_flags,
-             "public-flags": public_flags, "symlink-root": symlink_root}
+             "public-flags": public_flags, "symlink-root": symlink_root, "cleanup-receipt": cleanup_receipt}
     cases.update({f"cross-{mode}": lambda cli, base, mode=mode: cross_tier(cli, base, mode == "dry")
                   for mode in ("dry", "real")})
     cases.update({f"quarantine-{mode}": lambda cli, base, mode=mode: quarantine(cli, base, mode)

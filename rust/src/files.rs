@@ -472,6 +472,13 @@ fn rename(from: &File, old: &Path, to: &File, new: &Path) -> io::Result<()> {
 }
 
 pub const QUARANTINE: &str = ".fsgc-quarantine-";
+pub const CLEANUP_RECIPE: &str = ".fsgc-cleanup-recipe-";
+
+pub fn recovery_name(name: &std::ffi::OsStr) -> bool {
+    name.as_bytes().starts_with(QUARANTINE.as_bytes())
+        || name.as_bytes().starts_with(CLEANUP_RECIPE.as_bytes())
+}
+
 const STAGED: &str = "item";
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -642,7 +649,7 @@ impl<'a> Quarantine<'a> {
         // rmdir and unlink cannot be atomic. Keep an independently durable
         // sibling copy before removing the recognized journal.
         let mut backup = tempfile::Builder::new()
-            .prefix(".fsgc-cleanup-recipe-")
+            .prefix(CLEANUP_RECIPE)
             .tempfile_in(fd_path(self.parent))?;
         backup.write_all(&data)?;
         backup.as_file().sync_all()?;
