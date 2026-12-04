@@ -3,6 +3,7 @@ compile_error!("Rust fsgc requires Linux");
 
 mod discovery;
 mod files;
+mod github;
 mod providers;
 
 use clap::Parser;
@@ -27,6 +28,9 @@ struct Args {
     /// Explain an automatic run without moving or deleting files
     #[arg(long, requires = "auto")]
     dry_run: bool,
+    /// Assert exclusive access to linked worktrees and shared Git state during the run
+    #[arg(long, requires = "auto")]
+    git_quiescent: bool,
     /// Available bytes target for the filesystem containing ROOT
     #[arg(long, default_value_t = 5 * 1024 * 1024 * 1024)]
     min_free_bytes: u64,
@@ -45,14 +49,9 @@ fn print(line: std::fmt::Arguments<'_>) -> io::Result<()> {
     out.flush()
 }
 
-fn review_reason(root: &Root, item: &Item, now: i64, budget: &mut usize) -> String {
+fn review_reason(item: &Item) -> String {
     if item.pinned {
         return "pinned".into();
-    }
-    if item.tier == Tier::GitHub {
-        let age = providers::github_head_age(root, &item.path, now);
-        let evidence = providers::github_evidence(root, &item.path, budget);
-        return format!("HEAD age days={age:?}; {evidence}");
     }
     if item.tier == Tier::Downloads {
         return "no trusted byte-for-byte recovery source".into();
@@ -135,10 +134,49 @@ fn run(args: Args) -> io::Result<()> {
                 item.tier, item.blocks, recency, item.path
             ))
         };
+        if item.tier == Tier::GitHub {
+            let age = providers::github_head_age(&root, &item.path, now);
+            match github::inspect(&root, item, now, &mut budget, args.git_quiescent, evict_at) {
+                Ok(detail) => {
+                    let action = if evict_at.is_some() {
+                        evicted += 1;
+                        "evicted"
+                    } else if args.dry_run && pressure && selection {
+                        "would-evict"
+                    } else {
+                        "suggest"
+                    };
+                    report(action, &format!("{detail}; HEAD age days={age:?}"))?;
+                }
+                Err(error) => {
+                    let tip = (!args.git_quiescent)
+                        .then(|| providers::github_review_tip(&root, &item.path, &mut budget))
+                        .flatten();
+                    let mut reason = format!("HEAD age days={age:?}; {error}");
+                    if let Some(tip) = tip {
+                        reason.push_str("; ");
+                        reason.push_str(&tip);
+                    }
+                    report("suggest", &reason)?;
+                }
+            }
+            continue;
+        }
         if matches!(item.kind, Kind::Review(_)) {
+            report("suggest", &review_reason(item))?;
+            continue;
+        }
+        if args.git_quiescent
+            && item
+                .path
+                .ancestors()
+                .skip(1)
+                .take_while(|p| p.starts_with(&root.path))
+                .any(|p| std::fs::symlink_metadata(p.join(".git")).is_ok())
+        {
             report(
                 "suggest",
-                &review_reason(&root, item, now, &mut budget.probes),
+                "inside Git checkout selected for whole-worktree evaluation",
             )?;
             continue;
         }

@@ -34,6 +34,8 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Restore public artifacts with the installed release CLI
         run: make rust-public-test
+      - name: Restore a public GitHub worktree with the installed release CLI
+        run: make rust-github-test
 
   publish:
     needs: test

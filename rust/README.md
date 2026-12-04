@@ -39,7 +39,7 @@ concurrent changes can affect estimates.
 | --- | --- | --- |
 | 1 | CPython bytecode | The system `/usr/bin/python3` must reproduce the entire cache file from an adjacent regular source within the scan root. Both files must belong to the effective user and be at most 2 MiB. The cache must have at least two days of inactivity. Other local build signatures stay suggest-only. |
 | 2 | Public dependencies and models | Standard crates.io Cargo archives and regular files in immutable Hugging Face model snapshots. An anonymous live HTTPS response must match the exact local bytes. These files must have at least 60 days of inactivity. |
-| 3 | GitHub code and linked worktrees | A bounded anonymous probe can compare the current branch tip at a canonical GitHub origin with local HEAD. The whole checkout stays suggest-only because equal HEADs leave working tree changes, ignored and untracked entries, local refs, Git objects, and worktree metadata unproven. Missing, stale, detached and inaccessible refs yield incomplete evidence. No checkout or worktree directory is moved. |
+| 3 | GitHub code and linked worktrees | Automatic removal can verify a small, inactive, ordinary linked worktree against a fresh anonymous GitHub fetch. It requires `--git-quiescent`, space pressure, and independent recovery of the complete checkout. Standalone repositories and unsupported linked worktrees remain suggestions. |
 | 4 | Large Downloads and old archives | A large-file or age signal can justify review. The family stays suggest-only because there is no verified copy or restoration rule for the exact contents. |
 
 The supported providers emit the matched source or artifact and SHA-256. A proof
@@ -121,6 +121,113 @@ hard links, and an inaccessible model coordinate. It uses no real user caches.
 Use `FSGC_PUBLIC_MEDIUM=1` with the same command to also round-trip a
 17,480,501-byte quantized ONNX weight with a 20,000,000-byte proof budget.
 The HTTP boundary unit tests simulate network loss and hostile redirects.
+
+
+## Recoverable GitHub worktrees
+
+`fsgc ROOT --auto --git-quiescent --dry-run` evaluates Git candidates without
+removing them. Omit `--dry-run` for pressure-driven removal. Use
+`--git-quiescent` only when you can keep every other process from using or
+changing the linked checkout, its ancestors, and its repository for the
+duration of the run. This includes editors, background jobs, other fsgc
+invocations, and Git commands from the retained main checkout. A scan root
+must contain both the linked worktree and the main repository. The scan root
+itself and standalone checkouts are suggestion-only.
+
+The proof requires an attached SHA-1 HEAD at the exact tip of the same
+`refs/heads/…` on a public GitHub origin. It checks the ref anonymously, asks
+GitHub upload-pack for a shallow pack with no local haves, and loads and checks
+the pack in a fresh object store without alternates, promisor objects, or any
+repository templates. The pack must provide the commit, all trees and all blobs
+for that checkout. History before the tip is outside the proof. A second
+live ref check follows the byte comparison. A moved, deleted, private, or
+unreachable branch yields a suggestion. The branch may move after a successful
+proof. The recorded commit ID identifies the version to restore.
+
+Each attempted proof uses one of the shared `--remote-probes` slots and can make
+two timed ref queries plus one timed pack request. The pack response reserves
+up to 4 MiB plus one overflow-detection byte from `--remote-bytes`. The bound
+covers the pack response body, while the probe count and timeouts bound the
+small ref queries. The restored tree is limited to 64 MiB and 1,024 entries.
+The checked files and per-worktree metadata must have at least 60 days since
+access or modification on a filesystem that records access times and supports
+the required leases. Symlinks use modification time alone because reading the
+target string updates the link's access time. Low space and pins are checked
+again before removal.
+
+The CLI compares the raw restored bytes, file modes, symlink targets, and
+directory and entry census against the worktree, and compares a copy of the
+candidate index against the independent index. Extra entries include ignored
+files and empty directories. The linked worktree must have ordinary initial
+registration metadata. A private ref, a changed ORIG_HEAD, or HEAD reflog
+history beyond the initial registration prevents removal. The common Git
+directory stays in place, including the branch, all common objects, local-only
+branches, shared reflogs, and stash. Worktree-specific registration, its
+initial HEAD reflog, its index, and the materialized checkout are removed.
+
+Locks, ongoing Git operations, other linked worktrees, arbitrary repository
+configuration, repository-local ignore rules, tracked `.gitignore` or
+`.gitattributes`, LFS, submodules, sparse or partial checkouts, index flags or
+extensions other than the ordinary v2 index and its rebuildable tree cache,
+nested repositories, mount crossings, hard links, extended attributes and
+special files yield suggestions. Standalone metadata can contain unique
+objects even at a public branch tip. This provider never removes it. Proof Git
+commands use isolated configuration, no repository hooks, and anonymous
+HTTPS. The only command against the original Git repository is normal
+`git worktree remove`, with hooks and global settings disabled and a checked
+allowlist of repository settings.
+
+Git can skip ignored files in its own removal check. fsgc rejects ignore rules
+for this tier and inventories every entry again before asking Git to remove
+the worktree. It checks for observable process working directories and uses
+Linux leases to detect open regular files and block new writes to those
+inodes during removal. Leases leave directory entries and paths unprotected,
+and Git can read and then recursively remove a directory in multiple steps.
+Neither Git nor fsgc has an atomic check-and-remove for an ordinary worktree.
+A process that creates a file, renames a directory, or changes Git metadata in
+that gap can defeat the checks. The caller must enforce quiescence. Leave
+`--git-quiescent` off when you cannot do so.
+
+For an independent recovery, use the URL, branch ref and commit from the
+eviction record. Fetch into an empty repository over HTTPS, check that the
+recorded commit is reachable and intact, then check it out. The following
+example restores the disposable fixture. For another record use its exact
+values. Use a new directory and an environment with no Git credentials,
+configuration, or object-store overrides.
+
+```bash
+url=https://github.com/octocat/Hello-World.git
+ref=refs/heads/master
+commit=7fd1a60b01f91b314f59955a4e4d4e80d8edf11d
+restored=$(mktemp -d /mnt/data/fsgc-restore.XXXXXX)
+anon_git() {
+  env -i GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+    GIT_ATTR_NOSYSTEM=1 /usr/bin/git -c credential.helper= \
+    -c core.hooksPath=/dev/null -c http.followRedirects=false "$@"
+}
+anon_git init --template= "$restored" &&
+  anon_git -C "$restored" fetch --no-tags "$url" "$ref:refs/heads/recovery" &&
+  anon_git -C "$restored" merge-base --is-ancestor "$commit" refs/heads/recovery &&
+  anon_git -C "$restored" fsck --full &&
+  anon_git -C "$restored" checkout --detach "$commit"
+```
+
+If GitHub no longer serves the commit, the retained main repository can still
+recreate the linked checkout with `git worktree add PATH BRANCH` if its
+preserved branch still points to the desired commit. The old worktree
+registration and index timestamps are recreated by Git.
+
+To build and test an installed release CLI on a disposable real GitHub
+checkout, run from the repository root:
+
+```bash
+CARGO_TARGET_DIR=/mnt/data/fsgc-git-build TMPDIR=/mnt/data make rust-github-test
+```
+
+The test ages the disposable worktree and its metadata, verifies dry-run and
+actual removal, and recovers the original bytes and mode in a new repository
+fetched exclusively from GitHub. It also checks that shared-only state survives
+and that dirty or unsupported worktrees remain present.
 
 ## Reconstructing local bytecode offline
 

@@ -140,6 +140,15 @@ pub fn open_entry(dir: &File, name: &Path) -> io::Result<File> {
     )
 }
 
+pub fn open_leaf(dir: &File, name: &Path) -> io::Result<File> {
+    open_at(
+        dir.as_raw_fd(),
+        name,
+        libc::O_PATH | libc::O_NOFOLLOW,
+        NO_XDEV | NO_SYMLINKS | BENEATH,
+    )
+}
+
 // A directory cookie lets the scan release its descriptors while visiting deep children.
 pub struct Entries(*mut libc::DIR);
 
@@ -293,6 +302,18 @@ impl<'a> Lease<'a> {
             )));
         }
         Ok(Self { file, kind })
+    }
+
+    pub fn allow_readers(&mut self) -> io::Result<()> {
+        if !self.intact()
+            || unsafe { libc::fcntl(self.file.as_raw_fd(), F_SETLEASE, libc::F_RDLCK) } < 0
+        {
+            return Err(io::Error::other(
+                "file activity changed during lease downgrade",
+            ));
+        }
+        self.kind = libc::F_RDLCK;
+        Ok(())
     }
 
     pub fn intact(&self) -> bool {

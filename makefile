@@ -41,3 +41,11 @@ rust-public-test: rust-build
 	  install "$$target/release/fsgc" "$$installed/fsgc"; \
 	  uv run --isolated --no-project --with huggingface-hub==2.6.0 \
 	    python rust/tests/public_roundtrip.py "$$installed/fsgc"
+
+.PHONY: rust-github-test
+
+rust-github-test: rust-build
+	@set -eu; target="$${CARGO_TARGET_DIR:-rust/target}"; \
+	  installed=$$(mktemp -d); trap 'rm -rf -- "$$installed"' EXIT; \
+	  install "$$target/release/fsgc" "$$installed/fsgc"; \
+	  /usr/bin/python3 rust/tests/github_roundtrip.py "$$installed/fsgc"

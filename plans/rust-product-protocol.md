@@ -34,3 +34,9 @@ destructive operation while holding file leases. Preserve the Python package.
 - [x] Share bounded streaming anonymous verification across crates.io and immutable Hub snapshot files.
 - [x] Preserve shared cache entries and revalidate the Hub download lock and local file lease before eviction.
 - [x] Exercise installed release eviction and exact restoration with the native consumers in CI.
+
+## Git stage
+
+- [x] Reuse GitHub discovery and live ref checks to verify a bounded independent checkout.
+- [x] Gate automatic removal to quiescent linked worktrees and preserve the common repository.
+- [x] Add an installed-CLI round trip with separate GitHub restoration and refusal cases.

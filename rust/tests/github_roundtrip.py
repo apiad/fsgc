@@ -1,0 +1,191 @@
+"""Destructive tests use only linked worktrees created in a disposable fixture."""
+import hashlib
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+URL = "https://github.com/octocat/Hello-World.git"
+BRANCH = "master"
+ENV = {
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_ATTR_NOSYSTEM": "1",
+}
+
+
+def git(*args):
+    return subprocess.check_output(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
+         "-c", "http.followRedirects=false", "-c", "user.name=Fixture",
+         "-c", "user.email=fixture@example.invalid", *map(str, args)],
+        env=ENV, text=True,
+    ).strip()
+
+
+def age(*dirs):
+    timestamp = time.time() - 90 * 86400
+    for directory in dirs:
+        for path in [*directory.rglob("*"), directory]:
+            os.utime(path, (timestamp, timestamp), follow_symlinks=False)
+
+
+def contents(directory):
+    snapshot = {}
+    for path in sorted(directory.rglob("*")):
+        name = path.relative_to(directory)
+        if name.parts[0] == ".git":
+            continue
+        mode = stat.S_IMODE(path.lstat().st_mode)
+        if path.is_symlink():
+            snapshot[str(name)] = (mode, os.readlink(path))
+        elif path.is_file():
+            snapshot[str(name)] = (mode, hashlib.sha256(path.read_bytes()).hexdigest())
+        else:
+            assert path.is_dir()
+            snapshot[str(name)] = (mode, None)
+    return snapshot
+
+
+def run(cli, base):
+    scope = base / "scope"
+    scope.mkdir()
+    main, linked = scope / "main", scope / "linked"
+    store = main / ".git"
+    metadata = store / "worktrees" / "linked"
+    git("clone", "--quiet", "--template=", "--branch", BRANCH, URL, main)
+    git("-C", main, "switch", "--quiet", "--detach")
+    commit = git("-C", main, "rev-parse", BRANCH)
+
+    def add():
+        git("-C", main, "worktree", "add", "--quiet", linked, BRANCH)
+
+    def discard():
+        # Force is intentionally confined to cleanup of the disposable test fixture.
+        git("-C", main, "worktree", "remove", "--force", linked)
+
+    def scan(*options, quiescent=True):
+        args = ["--git-quiescent"] if quiescent else []
+        report = subprocess.check_output(
+            [cli, scope, "--auto", "--min-free-bytes", "18446744073709551615",
+             *args, *options], env={**ENV, "TMPDIR": str(base)}, text=True,
+        )
+        decision = next(line for line in report.splitlines()
+                        if line.startswith(("evicted ", "suggest ", "would-evict "))
+                        and f'path="{linked}"' in line)
+        print(decision, flush=True)
+        assert any("standalone checkout" in line for line in report.splitlines()
+                   if line.startswith("suggest ") and f'path="{main}"' in line), report
+        return decision
+
+    def reject(name, change, reason, undo=lambda: None):
+        add()
+        change()
+        age(linked, metadata)
+        decision = scan()
+        assert decision.startswith("suggest ") and reason in decision, (name, decision)
+        assert linked.is_dir() and metadata.is_dir(), name
+        undo()
+        discard()
+
+    add()
+    expected = contents(linked)
+    age(linked, metadata)
+    assert "requires --git-quiescent" in scan(quiescent=False)
+    assert "budget exhausted" in scan("--remote-probes", "0")
+    assert "budget exhausted" in scan("--remote-bytes", "0")
+    assert "exceeds byte budget" in scan("--remote-bytes", "2")
+    assert scan("--dry-run").startswith("would-evict ")
+    assert linked.exists() and metadata.exists()
+    # Preserve a shared-only ref, stash slot and object, including its non-remote commit.
+    unique = subprocess.check_output(
+        ["/usr/bin/git", "-C", main, "-c", "user.name=Fixture",
+         "-c", "user.email=fixture@example.invalid", "commit-tree", "HEAD^{tree}", "-p", commit],
+        input=b"local only\n", env=ENV,
+    ).decode().strip()
+    git("-C", main, "update-ref", "refs/heads/local-only", unique)
+    git("-C", main, "update-ref", "--create-reflog", "refs/stash", unique)
+    stash_log = (store / "logs/refs/stash").read_bytes()
+    with (linked / "README").open("rb") as held:
+        assert "active or lease unavailable" in scan()
+        assert not held.closed
+    age(linked, metadata)
+    assert scan().startswith("evicted ")
+    assert not linked.exists() and not metadata.exists()
+    assert git("-C", main, "rev-parse", f"refs/heads/{BRANCH}") == commit
+    assert git("-C", main, "rev-parse", "refs/heads/local-only") == unique
+    assert git("-C", main, "rev-parse", "refs/stash") == unique
+    assert (store / "logs/refs/stash").read_bytes() == stash_log
+    assert git("-C", main, "cat-file", "-t", unique) == "commit"
+
+    # No local clone, alternates or copied metadata. Fetch the named public ref.
+    restored = base / "restored"
+    git("init", "--quiet", "--template=", restored)
+    git("-C", restored, "fetch", "--quiet", "--depth=1", "--no-tags",
+        URL, f"refs/heads/{BRANCH}:refs/heads/recovery")
+    git("-C", restored, "checkout", "--quiet", "--detach", commit)
+    git("-C", restored, "fsck", "--full")
+    assert not (restored / ".git/objects/info/alternates").exists()
+    assert contents(restored) == expected
+    print(f"Restored {commit} from {URL}: {expected}", flush=True)
+
+    readme = linked / "README"
+    reject("untracked", lambda: (linked / "untracked").write_bytes(b"keep"), "untracked, ignored")
+    exclude = store / "info/exclude"
+
+    def ignored():
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text("ignored\n")
+        (linked / "ignored").write_bytes(b"keep")
+
+    reject("ignored", ignored, "repository-local ignore rules", exclude.unlink)
+    reject("modified", lambda: readme.write_bytes(b"changed"), "worktree bytes differ")
+    reject("mode", lambda: readme.chmod(0o755), "file type or mode differs")
+
+    def sparse():
+        with readme.open("wb") as file:
+            file.truncate(8192)
+
+    reject("sparse file", sparse, "sparse file or unsupported extent query")
+
+    def stage():
+        readme.write_bytes(b"staged")
+        git("-C", linked, "add", "README")
+
+    reject("staged", stage, "staged paths or modes differ")
+    reject("assume unchanged", lambda: git("-C", linked, "update-index", "--assume-unchanged", "README"),
+           "unsupported index")
+    reject("skip worktree", lambda: git("-C", linked, "update-index", "--skip-worktree", "README"),
+           "unsupported index")
+    reject("nested repo", lambda: git("init", "--quiet", "--template=", linked / "nested"),
+           "untracked, ignored")
+    reject("special file", lambda: os.mkfifo(linked / "fifo"), "special or hard-linked")
+    reject("in-progress", lambda: (metadata / "MERGE_HEAD").write_text(commit + "\n"),
+           "operation, private refs or unsupported")
+    reject("private reflog", lambda: (metadata / "logs/HEAD").write_text(f"{commit} {unique} local\n"),
+           "worktree reflog")
+    reject("lock", lambda: git("-C", main, "worktree", "lock", linked),
+           "worktree lock", lambda: git("-C", main, "worktree", "unlock", linked))
+    reject("pin", lambda: (linked / ".fsgc-pin").touch(), "pinned worktree")
+    reject("other worktree", lambda: git("-C", main, "worktree", "add", "--quiet", "--detach", scope / "other"),
+           "other linked worktrees", lambda: git("-C", main, "worktree", "remove", scope / "other"))
+    git("-C", main, "update-ref", f"refs/heads/{BRANCH}", unique)
+    reject("local branch tip", lambda: None, "current GitHub branch does not match HEAD")
+    git("-C", main, "update-ref", f"refs/heads/{BRANCH}", commit)
+    marker = base / "executed"
+    script = base / "fsmonitor"
+    script.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+    script.chmod(0o755)
+    reject("unsafe config", lambda: git("-C", main, "config", "core.fsmonitor", script),
+           "unsupported or duplicate repository config",
+           lambda: git("-C", main, "config", "--unset", "core.fsmonitor"))
+    assert not marker.exists()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="fsgc-github-") as directory:
+        run(Path(sys.argv[1]).resolve(), Path(directory))

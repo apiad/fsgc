@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rust can verify and remove an inactive, quiescent GitHub linked worktree under space pressure while retaining the shared Git repository. Standalone repositories remain suggestions.
+
 - Rust public eviction supports verified regular Hugging Face model snapshot copies and streams anonymous public proofs under a configurable per-run byte budget.
 
 - Linux Rust CLI preview with streaming suggestions, per-item recovery proofs, and pressure-gated eviction of verified CPython bytecode and crates.io archives.
