@@ -619,13 +619,51 @@ impl<'a> Quarantine<'a> {
     }
 
     pub fn close(self) -> io::Result<()> {
+        use std::io::Write;
         if !self.still_at()? {
             return Err(io::Error::other("quarantine path was substituted"));
         }
         let path = Path::new(&self.name);
-        let (record, _) = quarantine_record(&self.dir)?;
+        let (record, journal) = quarantine_record(&self.dir)?;
+        quarantine_contents(&self.dir, record, false)?;
+        let snapshot = journal.metadata()?;
+        let data = bytes(&journal, 32 * 1024)?;
+        // rmdir and unlink cannot be atomic. Keep an independently durable
+        // sibling copy before removing the recognized journal.
+        let mut backup = tempfile::Builder::new()
+            .prefix(".fsgc-cleanup-recipe-")
+            .tempfile_in(fd_path(self.parent))?;
+        backup.write_all(&data)?;
+        backup.as_file().sync_all()?;
+        let (_, receipt) = backup.keep().map_err(|error| error.error)?;
+        sync_directory(self.parent)?;
+        if !self.still_at()? {
+            return Err(io::Error::other(
+                "quarantine path was substituted; recipe retained",
+            ));
+        }
+        quarantine_contents(&self.dir, record, false)?;
+        if !same_snapshot(
+            &snapshot,
+            &open_entry(&self.dir, Path::new(record))?.metadata()?,
+            true,
+        ) {
+            return Err(io::Error::other(
+                "quarantine record changed; recipe retained",
+            ));
+        }
         fs::remove_file(fd_path(&self.dir).join(record))?;
-        fs::remove_dir(fd_path(self.parent).join(path))?;
+        if let Err(error) = fs::remove_dir(fd_path(self.parent).join(path)) {
+            if self.still_at().unwrap_or(false)
+                && rename(self.parent, name(&receipt), &self.dir, Path::new(record)).is_ok()
+            {
+                sync_directory(&self.dir)?;
+                sync_directory(self.parent)?;
+            }
+            return Err(error);
+        }
+        sync_directory(self.parent)?;
+        fs::remove_file(receipt)?;
         sync_directory(self.parent)
     }
 
@@ -667,6 +705,18 @@ fn quarantine_record(dir: &File) -> io::Result<(&'static str, File)> {
     }
 }
 
+fn quarantine_contents(dir: &File, record: &str, allow_staged: bool) -> io::Result<()> {
+    let mut entries = Entries::open(dir, 0)?;
+    while let Some(entry) = entries.next()? {
+        if entry != record && (!allow_staged || entry != STAGED) {
+            return Err(io::Error::other(
+                "unexpected quarantine contents; journal retained",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn recover(root: &Root, path: &Path) -> io::Result<&'static str> {
     let parent = root.parent(path)?;
     let dir = open_entry(&parent, name(path))?;
@@ -675,6 +725,7 @@ pub fn recover(root: &Root, path: &Path) -> io::Result<&'static str> {
         return Err(io::Error::other("untrusted quarantine directory"));
     }
     let (record, journal) = quarantine_record(&dir)?;
+    quarantine_contents(&dir, record, true)?;
     let authorized = record == "authorized";
     let journal_meta = journal.metadata()?;
     if journal_meta.uid() != meta.uid()
