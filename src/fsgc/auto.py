@@ -90,6 +90,33 @@ def allocated(fd: int, mount: int) -> int:
     return blocks
 
 
+def completed_identity(job: int, mount: int) -> list[int]:
+    try:
+        with entry(job, RECORD) as record:
+            info = verified(record, mount)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_mode & 0o022
+                or info.st_size > 256
+            ):
+                raise IneligibleError("invalid completion record")
+            with open(f"/proc/self/fd/{record}", "rb") as source:
+                try:
+                    expected = json.loads(source.read(257))
+                except ValueError:
+                    raise IneligibleError("invalid completion record") from None
+    except FileNotFoundError:
+        raise IneligibleError("no completion record") from None
+    if (
+        not isinstance(expected, list)
+        or len(expected) != 3
+        or any(type(value) is not int for value in expected)
+    ):
+        raise IneligibleError("invalid completion record")
+    return expected
+
+
 def candidate(job: int, mount: int) -> int:
     private_dir(job, mount)
     lock = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=job)
@@ -98,29 +125,7 @@ def candidate(job: int, mount: int) -> int:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise IneligibleError("job lock is held") from None
-        try:
-            with entry(job, RECORD) as record:
-                info = verified(record, mount)
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_nlink != 1
-                    or info.st_mode & 0o022
-                    or info.st_size > 256
-                ):
-                    raise IneligibleError("invalid completion record")
-                with open(f"/proc/self/fd/{record}", "rb") as source:
-                    try:
-                        expected = json.loads(source.read(257))
-                    except ValueError:
-                        raise IneligibleError("invalid completion record") from None
-        except FileNotFoundError:
-            raise IneligibleError("no completion record") from None
-        if (
-            not isinstance(expected, list)
-            or len(expected) != 3
-            or any(type(value) is not int for value in expected)
-        ):
-            raise IneligibleError("invalid completion record")
+        expected = completed_identity(job, mount)
         with entry(job, OUTPUT) as output:
             info = verified(output, mount)
             if not stat.S_ISDIR(info.st_mode) or identity(info) != expected:

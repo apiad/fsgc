@@ -27,6 +27,7 @@ Put done tasks into the Archive.
 ---
 
 ## Archive
+- [x] Run the isolated single-output execution spike.
 
 - [x] Implement the experimental automatic dry-run spike.
 - [x] Demonstrate a real C compilation as a cooperating v1 registry producer.

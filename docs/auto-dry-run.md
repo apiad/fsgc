@@ -71,3 +71,33 @@ directories it creates.
 The failure case exercises a compiler error. The example verifies ordinary
 record publication and lock release. Power-loss durability is outside its scope.
 The report estimates allocated bytes without testing actual reclamation.
+
+## Single-output execution fixture
+
+Run `uv run --locked python examples/single_output.py` from the experimental
+worktree on Linux with `cc` on PATH. It creates a new 0700 directory under
+`/mnt/data`, compiles and runs a C executable, and writes and fsyncs a 16 MiB
+payload with a verified allocation. It publishes the v1 record under the
+producer lock and selects that exact output by identity. The example takes no
+scope or job argument and does not consult the pressure threshold.
+
+The executor locks the fixed job without waiting, checks the registry, job,
+record, output and both expected files, then uses descriptor-relative unlink
+and rmdir. It checks Linux mount IDs, including for files. This fixture has a
+flat output and rejects extra entries, nested directories, links and special
+files. The private directories and the producer's flock discipline are part of
+the safety model. Processes with the same UID that ignore the lock, privileged
+namespace changes, and filesystems that lack local flock or mount-ID semantics
+are outside that model.
+
+The example exercises refusal under lock contention, a first-unlink I/O error
+followed by a successful retry, a repeated execution with no output, and refusal
+of a replacement. A mid-delete failure propagates without updating the record.
+Removing a child changes the output directory ctime, so a partially deleted
+tree fails the v1 identity check on retry. There is no rollback or crash recovery.
+
+The estimate sums allocated blocks for the directory and its two files. The
+observed delta uses available filesystem blocks before and after the operation.
+It describes the entire mount. An adjacent pre-deletion sample shows whether
+the counter also moved during validation, and cannot attribute activity during
+deletion. The example keeps the small fixture and replacement for inspection.
