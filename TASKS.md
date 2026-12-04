@@ -29,6 +29,7 @@ Put done tasks into the Archive.
 ## Archive
 
 - [x] Implement the experimental automatic dry-run spike.
+- [x] Demonstrate a real C compilation as a cooperating v1 registry producer.
 
 - [x] **Behavioral abandonment heuristics.** Parallel `behaviors.yaml` catalog (Stale Code Project / Old Download / Forgotten Archive / Old Large ML Weights). REVIEW section in proposal, typed-`yes` confirmation gate, `review: true` JSONL journal flag, trail roundtrip for stale_dir matches. Spec: `plans/abandonment-heuristics-design.md`. (2026-06-08)
 - [x] **Fast scan: signature-derived MCTS priors + wall-clock budget.** Engine builds `directory_priors` from signature literals at startup; scanner select_node gains tier 1.5 (cold-cache exploration priority). Default `--budget 10` (configurable, `--full` opts out). 12 new tests. On `~/`: 0.46 GB across 9 groups in 10 s, surfacing browser caches + Python venvs first. Spec: `plans/fast-scan-priors-and-budget.md`. (2026-06-08)

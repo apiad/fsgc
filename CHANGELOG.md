@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - Added experimental Linux `fsgc --auto --dry-run PATH` pressure checks and read-only reports for completed managed builds.
+- Added a runnable C compilation example for the experimental v1 producer contract.
 
 ### Behavioral abandonment heuristics (NEW)
 - **`behaviors.yaml` catalog** ships four v1 rules that catch what signatures can't: Stale Code Project (180-day `.git/HEAD` mtime), Old Download (90-day file mtime under `**/Downloads/*`), Forgotten Archive (90-day file mtime, archive/installer extensions anywhere), Old Large ML Weights (180-day file mtime, weight extensions, ≥500 MB).
