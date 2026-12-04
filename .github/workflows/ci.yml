@@ -31,6 +31,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make rust-check rust-test
+      - uses: astral-sh/setup-uv@v5
+      - name: Restore public artifacts with the installed release CLI
+        run: make rust-public-test
 
   publish:
     needs: test

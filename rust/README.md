@@ -38,7 +38,7 @@ concurrent changes can affect estimates.
 | Priority | Candidate | Automatic recovery rule |
 | --- | --- | --- |
 | 1 | CPython bytecode | The system `/usr/bin/python3` must reproduce the entire cache file from an adjacent regular source within the scan root. Both files must belong to the effective user and be at most 2 MiB. The cache must have at least two days of inactivity. Other local build signatures stay suggest-only. |
-| 2 | Public dependencies and models | A regular archive in a standard crates.io Cargo registry cache must match the anonymous HTTPS response from the canonical static crates.io endpoint byte-for-byte. Requests use no credentials, redirects or user configuration. Limit 16 MiB and eight seconds per transfer, at most four requests per scan by default across providers. The archive must have at least 60 days of inactivity. The verifier retains extracted sources and other copies. Other dependency stores and all model caches stay suggest-only. |
+| 2 | Public dependencies and models | Standard crates.io Cargo archives and regular files in immutable Hugging Face model snapshots. An anonymous live HTTPS response must match the exact local bytes. These files must have at least 60 days of inactivity. |
 | 3 | GitHub code and linked worktrees | A bounded anonymous probe can compare the current branch tip at a canonical GitHub origin with local HEAD. The whole checkout stays suggest-only because equal HEADs leave working tree changes, ignored and untracked entries, local refs, Git objects, and worktree metadata unproven. Missing, stale, detached and inaccessible refs yield incomplete evidence. No checkout or worktree directory is moved. |
 | 4 | Large Downloads and old archives | A large-file or age signal can justify review. The family stays suggest-only because there is no verified copy or restoration rule for the exact contents. |
 
@@ -58,6 +58,69 @@ during the move or if a writer claims the original name before restore, inspect
 the adjacent `.fsgc-quarantine-*/item` before moving it back. The tool does
 not reclaim staged entries automatically. Dry runs use read-only descriptors
 without leases and report that the real run checks them again.
+
+## Public artifact recovery
+
+- Cargo supports conventional crates.io registry cache directory names. The
+  versioned archive must match the canonical `static.crates.io` response.
+  Extracted sources, indexes, and alternate registry caches are outside the
+  eviction unit. Run `cargo fetch --locked` in the same project with the same
+  `CARGO_HOME` to restore the missing archive.
+- Hugging Face supports regular files that the Hub client stores in
+  `models--OWNER--REPO/snapshots/COMMIT/FILE` in its documented
+  [cache without symlinks](https://huggingface.co/docs/huggingface_hub/en/guides/manage-cache).
+  This layout also occurs with `HF_HUB_DISABLE_SYMLINKS=1`. Scan the Hub cache
+  root or an ancestor. Restore with `hf_hub_download(repo_id, filename,
+  revision=commit, cache_dir=cache, token=False)`. The client rediscovers the
+  same snapshot entry and can subsequently use it with `local_files_only=True`.
+  Load the model or file again after restoration if its consumer uses a local path.
+- The model eviction unit is one snapshot file. Hub symlinks, shared blobs
+  (including a corresponding blob for a regular snapshot file), refs, hard
+  links, Xet stores, local-directory exports, unnamespaced repositories, and
+  caches with alternate endpoints are outside scope. Use this provider only
+  with the canonical Hub cache and pin snapshots that must stay ready for
+  offline use or that have external symlinks. The scan does not search for
+  arbitrary external links into regular snapshot files.
+- Clear-environment system Python streams each full body over direct HTTPS
+  and enforces a pinned commit in the Hub origin response. One redirect is
+  allowed for a Hub model, to its same-origin model resolve-cache endpoint
+  or to `cas-bridge.xethub.hf.co` or `us.aws.cdn.hf.co`. Cargo rejects redirects. The transport uses
+  no credentials, cookies, proxies, or user configuration. A timeout,
+  unsupported redirect, unavailable origin, or size or digest mismatch
+  leaves the file in place.
+- `--remote-probes` defaults to four logical probes per auto run (up to 16,
+  counting GitHub evidence too). A Hub probe may issue two HTTP requests.
+  `--remote-bytes` reserves each public artifact's local size before a
+  request, including failed attempts. It defaults to 16 MiB total per run,
+  supports up to 1 GiB, and allows one extra byte per body to detect overflow.
+  The crate ceiling remains 16 MiB. Requests are bounded by an eight-second
+  process timeout through 16 MiB and 90 seconds above it, plus one second
+  for forced termination. Larger files require explicit bandwidth opt-in.
+  Each proof transfers the whole file, including in dry-run.
+- Before eviction, fsgc acquires the Hub client's per-repo ETag download lock
+  and a Linux write lease on the regular file. It hashes the file under the
+  lease and rechecks the lock identity, shared-blob absence, file identity,
+  pin, activity, and pressure through staging. Cargo archives use the same
+  file lease and staging checks. Filesystems without usable locks or leases
+  fail closed. Proof expires 30 seconds after the response completes. Availability can
+  change later.
+
+Run the installed release CLI round trip with separate disposable caches:
+
+```bash
+mkdir -p /mnt/data/fsgc-public-tmp
+TMPDIR=/mnt/data/fsgc-public-tmp CARGO_TARGET_DIR=/mnt/data/fsgc-build \
+  make rust-check rust-test rust-public-test
+```
+
+The live test downloads a 520,212-byte pinned model weight and a small
+`cfg-if` crate, proves and evicts both, and checks their restored SHA-256
+digests. It exercises budget exhaustion, pins, an open file, a held Hub
+download lock, modified bytes, a mutable snapshot name, shared blobs and
+hard links, and an inaccessible model coordinate. It uses no real user caches.
+Use `FSGC_PUBLIC_MEDIUM=1` with the same command to also round-trip a
+17,480,501-byte quantized ONNX weight with a 20,000,000-byte proof budget.
+The HTTP boundary unit tests simulate network loss and hostile redirects.
 
 ## Reconstructing local bytecode offline
 

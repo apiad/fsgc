@@ -25,7 +25,16 @@ pub enum Tier {
 #[derive(Clone, Debug)]
 pub enum Kind {
     Bytecode,
-    Crate { name: String, version: String },
+    Crate {
+        name: String,
+        version: String,
+    },
+    Hub {
+        cache: PathBuf,
+        model: String,
+        revision: String,
+        filename: String,
+    },
     Review(String),
 }
 
@@ -50,7 +59,7 @@ impl Item {
         }
         let days = match self.kind {
             Kind::Bytecode => 2,
-            Kind::Crate { .. } => 60,
+            Kind::Crate { .. } | Kind::Hub { .. } => 60,
             Kind::Review(_) => return Err("provider has no eviction proof"),
         };
         if !self.use_known {
@@ -83,6 +92,7 @@ impl Item {
         match &self.kind {
             Kind::Bytecode => "CPython bytecode",
             Kind::Crate { .. } => "crates.io archive",
+            Kind::Hub { .. } => "Hugging Face snapshot copy",
             Kind::Review(label) => label,
         }
     }
@@ -219,6 +229,42 @@ fn crate_archive(path: &Path) -> Option<Kind> {
     })
 }
 
+fn hub_snapshot(path: &Path) -> Option<Kind> {
+    let allowed = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    };
+    let snapshots = path
+        .ancestors()
+        .skip(2)
+        .find(|p| p.file_name() == Some(OsStr::new("snapshots")))?;
+    let repo = snapshots.parent()?;
+    let key = repo.file_name()?.to_str()?.strip_prefix("models--")?;
+    let (owner, model) = key.split_once("--")?;
+    if !allowed(owner) || !allowed(model) || model.contains("--") {
+        return None;
+    }
+    let relative = path.strip_prefix(snapshots).ok()?;
+    let (revision, filename) = relative.to_str()?.split_once('/')?;
+    if revision.len() != 40
+        || !revision
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        || !filename.split('/').all(allowed)
+    {
+        return None;
+    }
+    Some(Kind::Hub {
+        cache: repo.parent()?.to_owned(),
+        model: format!("{owner}/{model}"),
+        revision: revision.into(),
+        filename: filename.into(),
+    })
+}
+
 fn classify(
     path: &Path,
     file: &File,
@@ -246,7 +292,7 @@ fn classify(
     if name.ends_with(".pyc") && path.parent()?.file_name()? == "__pycache__" {
         return Some((Tier::Local, Kind::Bytecode));
     }
-    if let Some(kind) = crate_archive(path) {
+    if let Some(kind) = crate_archive(path).or_else(|| hub_snapshot(path)) {
         return Some((Tier::Public, kind));
     }
     if meta.len() >= LARGE

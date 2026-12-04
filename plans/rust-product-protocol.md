@@ -28,3 +28,9 @@ destructive operation while holding file leases. Preserve the Python package.
   source identity check during eviction.
 - [x] Document the offline replay settings and add installed-binary fixtures
   for supported bytecode, protected inputs, missing tools and source races.
+
+## Public tier
+
+- [x] Share bounded streaming anonymous verification across crates.io and immutable Hub snapshot files.
+- [x] Preserve shared cache entries and revalidate the Hub download lock and local file lease before eviction.
+- [x] Exercise installed release eviction and exact restoration with the native consumers in CI.

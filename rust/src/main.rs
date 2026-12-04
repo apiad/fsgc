@@ -30,9 +30,13 @@ struct Args {
     /// Available bytes target for the filesystem containing ROOT
     #[arg(long, default_value_t = 5 * 1024 * 1024 * 1024)]
     min_free_bytes: u64,
-    /// Maximum anonymous public archive fetches per run
+    /// Maximum anonymous origin probes per run
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u64).range(0..=16))]
     remote_probes: u64,
+    /// Total artifact body bytes reserved for anonymous public proofs per run
+    #[arg(long, default_value_t = 16 * 1024 * 1024,
+          value_parser = clap::value_parser!(u64).range(0..=1_073_741_824))]
+    remote_bytes: u64,
 }
 
 fn print(line: std::fmt::Arguments<'_>) -> io::Result<()> {
@@ -104,10 +108,13 @@ fn run(args: Args) -> io::Result<()> {
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    let mut budget = if args.auto {
-        args.remote_probes as usize
-    } else {
-        0
+    let mut budget = providers::PublicBudget {
+        probes: if args.auto {
+            args.remote_probes as usize
+        } else {
+            0
+        },
+        bytes: args.remote_bytes,
     };
     let mut evicted = 0;
     let mut claims = BTreeMap::new();
@@ -129,7 +136,10 @@ fn run(args: Args) -> io::Result<()> {
             ))
         };
         if matches!(item.kind, Kind::Review(_)) {
-            report("suggest", &review_reason(&root, item, now, &mut budget))?;
+            report(
+                "suggest",
+                &review_reason(&root, item, now, &mut budget.probes),
+            )?;
             continue;
         }
         let proof = providers::inspect(&root, item, now, &mut budget, evict_at);

@@ -28,6 +28,8 @@ Put done tasks into the Archive.
 
 ## Archive
 
+- [x] Verify and restore public Cargo archives and Hugging Face model snapshot files for Rust PR #2. See `plans/rust-product-protocol.md`.
+
 - [x] Verify CPython bytecode ownership, eviction, and offline replay for Rust PR #2. See `plans/rust-product-protocol.md`.
 
 - [x] Complete the Rust discovery and ranking stage for PR #2. See `plans/rust-product-protocol.md`.

@@ -30,4 +30,14 @@ rust-check:
 	cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 
 rust-test:
+	/usr/bin/python3 rust/tests/public_transport.py
 	cargo test --locked --manifest-path rust/Cargo.toml
+
+.PHONY: rust-public-test
+
+rust-public-test: rust-build
+	@set -eu; target="$${CARGO_TARGET_DIR:-rust/target}"; \
+	  installed=$$(mktemp -d); trap 'rm -rf -- "$$installed"' EXIT; \
+	  install "$$target/release/fsgc" "$$installed/fsgc"; \
+	  uv run --isolated --no-project --with huggingface-hub==2.6.0 \
+	    python rust/tests/public_roundtrip.py "$$installed/fsgc"

@@ -23,7 +23,7 @@ fn open_at(dir: RawFd, path: &Path, flags: i32, resolve: u64) -> io::Result<File
     let path = CString::new(path.as_os_str().as_bytes())?;
     let how = OpenHow {
         flags: (flags | libc::O_CLOEXEC) as u64,
-        mode: 0,
+        mode: if flags & libc::O_CREAT != 0 { 0o600 } else { 0 },
         resolve,
     };
     // openat2 rejects symlinks, including in intermediate path components.
@@ -212,6 +212,24 @@ pub fn open_regular(parent: &File, name: &Path, write: bool) -> io::Result<File>
     )?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+pub fn download_lock(parent: &File, name: &Path) -> io::Result<File> {
+    let file = open_at(
+        parent.as_raw_fd(),
+        name,
+        libc::O_RDWR | libc::O_CREAT | libc::O_NONBLOCK,
+        NO_XDEV | NO_SYMLINKS | BENEATH,
+    )?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != unsafe { libc::geteuid() }
+        || unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0
+    {
+        return Err(io::Error::other("Hub download lock active or unavailable"));
     }
     Ok(file)
 }

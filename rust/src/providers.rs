@@ -2,10 +2,11 @@ use crate::discovery::{Item, Kind, allocated, pinned};
 use crate::files::{self, Lease, Root};
 use sha2::{Digest, Sha256};
 use std::fs::Metadata;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const PY_LIMIT: u64 = 2 * 1024 * 1024;
 const CRATE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -101,40 +102,141 @@ fn source_name(path: &Path) -> Option<PathBuf> {
     Some(path.parent()?.parent()?.join(format!("{module}.py")))
 }
 
-fn crate_download(name: &str, version: &str, budget: &mut usize) -> io::Result<Vec<u8>> {
-    if *budget == 0 {
+pub struct PublicBudget {
+    pub probes: usize,
+    pub bytes: u64,
+}
+
+fn public_download(
+    url: &str,
+    revision: &str,
+    size: u64,
+    budget: &mut PublicBudget,
+) -> io::Result<(String, String)> {
+    if budget.probes == 0 || size > budget.bytes {
         return Err(io::Error::other(
-            "public probe budget exhausted or disabled",
+            "public probe or byte budget exhausted or disabled",
         ));
     }
-    *budget -= 1;
-    let url = format!("https://static.crates.io/crates/{name}/{name}-{version}.crate");
-    let output = Command::new("/usr/bin/curl")
+    budget.probes -= 1;
+    budget.bytes -= size;
+    let limit = if size <= CRATE_LIMIT { "8" } else { "90" };
+    let output = Command::new("/usr/bin/timeout")
         .env_clear()
         .current_dir("/")
-        .args([
-            "-q",
-            "--fail",
-            "--silent",
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "3",
-            "--max-time",
-            "8",
-            "--max-filesize",
-        ])
-        .arg(CRATE_LIMIT.to_string())
-        .args(["--write-out", "%{http_code}", "--", &url])
-        .stdout(Stdio::piped())
+        .args(["-k", "1", limit, "/usr/bin/python3", "-I", "-S", "-B", "-c"])
+        .arg(include_str!("public_fetch.py"))
+        .args([url, revision, &size.to_string()])
         .stderr(Stdio::null())
         .output()?;
-    if !output.status.success() || !output.stdout.ends_with(b"200") {
-        return Err(io::Error::other("public crates.io archive unavailable"));
+    if output.status.success()
+        && let Ok(proof) = std::str::from_utf8(&output.stdout)
+        && let Some((digest, etag)) = proof.trim_end().split_once(' ')
+    {
+        return Ok((digest.into(), etag.into()));
     }
-    let mut bytes = output.stdout;
-    bytes.truncate(bytes.len() - 3);
-    Ok(bytes)
+    Err(io::Error::other(
+        "anonymous public origin unavailable or response unsupported",
+    ))
+}
+
+fn public_proof(
+    root: &Root,
+    item: &Item,
+    file: &std::fs::File,
+    parent: &std::fs::File,
+    meta: &Metadata,
+    budget: &mut PublicBudget,
+    evict_at: Option<u64>,
+) -> io::Result<String> {
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other(
+            "public cache file is owned by another user",
+        ));
+    }
+    let (url, revision, hub) = match &item.kind {
+        Kind::Crate { name, version } => {
+            if meta.len() > CRATE_LIMIT {
+                return Err(io::Error::other("crate exceeds 16 MiB proof size limit"));
+            }
+            (
+                format!("https://static.crates.io/crates/{name}/{name}-{version}.crate"),
+                "",
+                None,
+            )
+        }
+        Kind::Hub {
+            cache,
+            model,
+            revision,
+            filename,
+        } => {
+            if !cache.starts_with(&root.path) {
+                return Err(io::Error::other("scan must include the Hub cache root"));
+            }
+            (
+                format!("https://huggingface.co/{model}/resolve/{revision}/{filename}"),
+                revision.as_str(),
+                Some((cache, format!("models--{}", model.replace('/', "--")))),
+            )
+        }
+        _ => unreachable!("public candidate has no public provider"),
+    };
+    let (expected, etag) = public_download(&url, revision, meta.len(), budget)?;
+    let proved_at = Instant::now();
+    let blob = hub
+        .as_ref()
+        .map(|(cache, repo)| cache.join(repo).join("blobs").join(&etag));
+    let unshared = || {
+        blob.as_ref().is_none_or(|blob| {
+            root.entry(blob)
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        })
+    };
+    let lock = if let (Some((cache, repo)), Some(_)) = (hub, evict_at) {
+        let path = cache.join(".locks").join(repo).join(format!("{etag}.lock"));
+        let file = files::download_lock(&root.parent(&path)?, files::name(&path))?;
+        Some((path, file))
+    } else {
+        None
+    };
+    let cache_intact = || {
+        unshared()
+            && lock.as_ref().is_none_or(|(path, lock)| {
+                root.entry(path)
+                    .and_then(|entry| Ok(files::same_inode(&entry.metadata()?, &lock.metadata()?)))
+                    .unwrap_or(false)
+            })
+    };
+    if !cache_intact() {
+        return Err(io::Error::other("shared Hub blob or changed cache lock"));
+    }
+    let lease = evict_at.map(|_| Lease::acquire(file, true)).transpose()?;
+    if !files::same_snapshot(meta, &file.metadata()?, true) {
+        return Err(io::Error::other("cache file changed before proof"));
+    }
+    let mut sha = Sha256::new();
+    let count = io::copy(&mut file.take(meta.len() + 1), &mut sha)?;
+    let digest = format!("{:x}", sha.finalize());
+    if count != meta.len() || digest != expected {
+        return Err(io::Error::other(
+            "local file differs from anonymous public bytes",
+        ));
+    }
+    if !files::same_snapshot(meta, &file.metadata()?, true) {
+        return Err(io::Error::other("cache file changed during proof"));
+    }
+    if let Some(min_free) = evict_at {
+        files::evict(root, item, parent, meta, min_free, || {
+            proved_at.elapsed() <= Duration::from_secs(30)
+                && lease.as_ref().is_some_and(Lease::intact)
+                && files::ordinary(meta, file)
+                && cache_intact()
+        })?;
+    }
+    Ok(format!(
+        "anonymous HTTPS {url} matched byte-for-byte; sha256={digest}"
+    ))
 }
 
 pub struct Proof {
@@ -146,7 +248,7 @@ pub fn inspect(
     root: &Root,
     item: &Item,
     now: i64,
-    budget: &mut usize,
+    budget: &mut PublicBudget,
     evict_at: Option<u64>,
 ) -> io::Result<Proof> {
     item.eligibility(now).map_err(io::Error::other)?;
@@ -172,12 +274,13 @@ pub fn inspect(
     {
         return Err(io::Error::other("use or modification changed during scan"));
     }
-    let local = matches!(item.kind, Kind::Bytecode);
-    let cached = files::bytes(&file, if local { PY_LIMIT } else { CRATE_LIMIT })?;
-    let remote = match &item.kind {
-        Kind::Crate { name, version } => Some(crate_download(name, version, budget)?),
-        _ => None,
-    };
+    if !matches!(item.kind, Kind::Bytecode) {
+        return Ok(Proof {
+            bytes: allocated(&meta),
+            detail: public_proof(root, item, &file, &parent, &meta, budget, evict_at)?,
+        });
+    }
+    let cached = files::bytes(&file, PY_LIMIT)?;
     // Hold leases only through local verification and the short commit phase, outside network I/O.
     let lease = evict_at.map(|_| Lease::acquire(&file, true)).transpose()?;
     let stable = || lease.as_ref().is_none_or(Lease::intact) && files::ordinary(&meta, &file);
@@ -253,20 +356,7 @@ pub fn inspect(
                 "isolated CPython recompiled {path:?} byte-for-byte; invalidation={invalidation} optimize={optimize} sha256={digest}"
             )
         }
-        Kind::Crate { name, version } => {
-            if remote.as_deref() != Some(&cached) {
-                return Err(io::Error::other(
-                    "local archive differs from public crates.io bytes",
-                ));
-            }
-            if let Some(min_free) = evict_at {
-                files::evict(root, item, &parent, &meta, min_free, stable)?;
-            }
-            format!(
-                "anonymous HTTPS crates.io download {name}@{version} matched byte-for-byte; sha256={digest}"
-            )
-        }
-        Kind::Review(_) => unreachable!("review candidates fail eligibility"),
+        _ => unreachable!("public and review candidates handled before bytecode proof"),
     };
     Ok(Proof {
         bytes: allocated(&meta),

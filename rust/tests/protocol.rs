@@ -207,11 +207,13 @@ fn public_archive_matches_and_cannot_authorize_modified_payload() {
         &["--auto", "--dry-run", "--min-free-bytes", PRESSURE],
     );
     assert!(dry.contains("would-evict tier=Public"), "{dry}");
-    fs::write(&archive, b"unique replacement").unwrap();
+    let mut modified = download.stdout.clone();
+    modified[0] ^= 1;
+    fs::write(&archive, &modified).unwrap();
     age(&archive);
     let result = run(root.path(), &["--auto", "--min-free-bytes", PRESSURE]);
-    assert!(result.contains("local archive differs"), "{result}");
-    assert_eq!(fs::read(&archive).unwrap(), b"unique replacement");
+    assert!(result.contains("local file differs"), "{result}");
+    assert_eq!(fs::read(&archive).unwrap(), modified);
     fs::write(&archive, &download.stdout).unwrap();
     age(&archive);
     let result = run(root.path(), &["--auto", "--min-free-bytes", PRESSURE]);
