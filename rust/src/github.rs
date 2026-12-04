@@ -264,7 +264,12 @@ impl Linked {
 
     fn metadata(&self, root: &Root) -> io::Result<Census> {
         let state = inspect_tree(root, &self.gitdir)?;
-        for path in state.keys() {
+        for (path, meta) in &state {
+            // Newer Git creates an empty files-backend refs directory at registration.
+            // Any child is still rejected by the allowlist below.
+            if path == Path::new("refs") && meta.is_dir() {
+                continue;
+            }
             require(
                 matches!(
                     path.to_str(),

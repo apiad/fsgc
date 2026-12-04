@@ -93,6 +93,7 @@ def run(cli, base):
         discard()
 
     add()
+    (metadata / "refs").mkdir(exist_ok=True)
     expected = contents(linked)
     age(linked, metadata)
     assert "requires --git-quiescent" in scan(quiescent=False)
@@ -166,6 +167,12 @@ def run(cli, base):
     reject("special file", lambda: os.mkfifo(linked / "fifo"), "special or hard-linked")
     reject("in-progress", lambda: (metadata / "MERGE_HEAD").write_text(commit + "\n"),
            "operation, private refs or unsupported")
+    def private_ref():
+        ref = metadata / "refs/worktree/private"
+        ref.parent.mkdir(parents=True, exist_ok=True)
+        ref.write_text(unique + "\n")
+
+    reject("private ref", private_ref, "operation, private refs or unsupported")
     reject("private reflog", lambda: (metadata / "logs/HEAD").write_text(f"{commit} {unique} local\n"),
            "worktree reflog")
     reject("lock", lambda: git("-C", main, "worktree", "lock", linked),
