@@ -30,7 +30,8 @@ rust-check:
 	cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 
 rust-test:
-	/usr/bin/python3 rust/tests/public_transport.py
+	/usr/bin/python3 -B rust/tests/public_transport.py
+	/usr/bin/python3 -B rust/tests/github_transport.py
 	cargo test --locked --manifest-path rust/Cargo.toml
 
 .PHONY: rust-public-test
@@ -76,3 +77,11 @@ rust-stream-test: rust-build
 	  installed=$$(mktemp -d); trap 'rm -rf -- "$$installed"' EXIT; \
 	  install "$$target/release/fsgc" "$$installed/fsgc"; \
 	  TMPDIR="$$installed" /usr/bin/python3 rust/tests/installed_scan.py "$$installed/fsgc" --stream-only
+
+.PHONY: rust-review-test
+
+rust-review-test: rust-build
+	@set -eu; target="$${CARGO_TARGET_DIR:-rust/target}"; \
+	  installed=$$(mktemp -d); trap 'rm -rf -- "$$installed"' EXIT; \
+	  install "$$target/release/fsgc" "$$installed/fsgc"; \
+	  /usr/bin/python3 -B rust/tests/final_review.py "$$installed/fsgc"

@@ -226,7 +226,11 @@ fn public_proof(
     if !files::same_snapshot(meta, &file.metadata()?, true) {
         return Err(io::Error::other("cache file changed during proof"));
     }
-    let detail = format!("anonymous HTTPS {url} matched byte-for-byte; sha256={digest}");
+    let detail = format!(
+        "anonymous HTTPS {url} matched byte-for-byte; sha256={digest}; restore mode={:04o} gid={}",
+        meta.mode() & 0o7777,
+        meta.gid()
+    );
     if let Some(attempt) = evict_at {
         files::evict(root, item, parent, meta, attempt, &detail, || {
             proved_at.elapsed() <= Duration::from_secs(30)
@@ -239,6 +243,7 @@ fn public_proof(
 }
 
 pub struct Proof {
+    pub source: Option<PathBuf>,
     pub bytes: u64,
     pub detail: String,
 }
@@ -261,9 +266,12 @@ pub fn inspect(
     let parent = root.parent(&item.path)?;
     let file = files::open_regular(&parent, files::name(&item.path), evict_at.is_some())?;
     let meta = file.metadata()?;
-    if !files::ordinary(&meta, &file) {
+    if meta.uid() != unsafe { libc::geteuid() }
+        || meta.gid() != unsafe { libc::getegid() }
+        || !files::ordinary(&meta, &file)
+    {
         return Err(io::Error::other(
-            "shared or zero blocks, extended attributes, or nonstandard permissions",
+            "unsupported ownership, links, allocation, or inode metadata",
         ));
     }
     if meta.ino() != item.inode
@@ -275,6 +283,7 @@ pub fn inspect(
     }
     if !matches!(item.kind, Kind::Bytecode) {
         return Ok(Proof {
+            source: None,
             bytes: allocated(&meta),
             detail: public_proof(root, item, &file, &parent, &meta, budget, evict_at)?,
         });
@@ -288,12 +297,9 @@ pub fn inspect(
     }
 
     let digest = format!("{:x}", Sha256::digest(&cached));
-    let detail = match &item.kind {
+    let (detail, source) = match &item.kind {
         Kind::Bytecode => {
             let uid = unsafe { libc::geteuid() };
-            if meta.uid() != uid {
-                return Err(io::Error::other("bytecode is owned by another user"));
-            }
             let path = source_name(&item.path)
                 .ok_or_else(|| io::Error::other("unknown CPython cache tag"))?;
             let dir = root.parent(&path)?;
@@ -347,23 +353,27 @@ pub fn inspect(
                 0
             };
             let detail = format!(
-                "isolated CPython recompiled {path:?} byte-for-byte; invalidation={invalidation} optimize={optimize} sha256={digest}"
+                "isolated CPython recompiled {path:?} byte-for-byte; invalidation={invalidation} optimize={optimize} sha256={digest}; restore mode={:04o} gid={}",
+                meta.mode() & 0o7777,
+                meta.gid()
             );
             if let Some(attempt) = evict_at {
                 files::evict(root, item, &parent, &meta, attempt, &detail, || {
                     stable() && source_intact()
                 })?;
             }
-            detail
+            (detail, path)
         }
         _ => unreachable!("public and review candidates handled before bytecode proof"),
     };
     Ok(Proof {
+        source: Some(source),
         bytes: allocated(&meta),
         detail,
     })
 }
 
+pub(crate) const GIT_TIP_LIMIT: u64 = 256 * 1024;
 const GIT_METADATA_LIMIT: u64 = 4 * 1024 * 1024;
 
 pub(crate) fn git_text(root: &Root, path: &Path) -> io::Result<String> {
@@ -538,13 +548,43 @@ pub(crate) fn git_command(seconds: &str) -> Command {
     command
 }
 
-pub(crate) fn github_live_tip(url: &str, branch: &str, commit: &str) -> bool {
-    git_command("8")
-        .args(["ls-remote", "--refs", "--exit-code", url, branch])
-        .output()
-        .is_ok_and(|result| {
-            result.status.success() && result.stdout == format!("{commit}\t{branch}\n").as_bytes()
-        })
+pub(crate) fn github_transport(seconds: &str) -> Command {
+    let mut command = Command::new("/usr/bin/timeout");
+    command
+        .env_clear()
+        .current_dir("/")
+        .args([
+            "-k",
+            "1",
+            seconds,
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+        ])
+        .arg(include_str!("github_pack.py"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+pub(crate) fn github_live_tip(
+    url: &str,
+    branch: &str,
+    commit: &str,
+    budget: &mut PublicBudget,
+) -> bool {
+    let cap = GIT_TIP_LIMIT;
+    if budget.bytes <= cap {
+        return false;
+    }
+    budget.bytes -= cap + 1;
+    github_transport("8")
+        .args([url, commit, &cap.to_string(), branch])
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 pub(crate) fn github_review_tip(
@@ -558,7 +598,7 @@ pub(crate) fn github_review_tip(
     let (gitdir, common) = git_dirs(root, path)?;
     let (url, branch, commit) = github_identity(root, &gitdir, &common)?;
     budget.probes -= 1;
-    Some(if github_live_tip(&url, &branch, &commit) {
+    Some(if github_live_tip(&url, &branch, &commit, budget) {
         format!("live anonymous GitHub ref {url} {branch} matches HEAD {commit}")
     } else {
         "live anonymous GitHub branch missing, changed or unavailable".into()

@@ -117,7 +117,7 @@ fn preserves_active_pinned_unknown_modified_and_shared_files() {
     assert!(result.contains("active or lease unavailable"), "{result}");
     assert!(result.contains("ancestor or cache pin"), "{result}");
     assert!(result.contains("did not reproduce exact bytes"), "{result}");
-    assert!(result.contains("shared or zero blocks"), "{result}");
+    assert!(result.contains("unsupported ownership, links"), "{result}");
     assert!(result.contains("recent access or modification"), "{result}");
     drop(held);
     for file in [active, pinned, invalid, orphan, shared, recent] {

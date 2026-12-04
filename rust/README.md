@@ -23,7 +23,20 @@ additional allocated estimate for that plan, separately from
 candidates. The model may select a last item larger than the remaining
 budget. It is an estimate based on the opening sample. Extent sharing,
 delayed reclamation and concurrent activity affect observed free space.
-`--remote-probes 0` disables the network.
+`--remote-probes 0` disables the network. An automatic preview can send public
+artifact coordinates and GitHub URLs and refs even when free space is healthy.
+
+Preview never opens a candidate for writing, takes file leases or maintenance
+locks, creates Hub lock files, or changes the scan tree. Preview roots must be reachable without traversing symlinks. Directory and file
+reads require `O_NOATIME`; directories that cannot be enumerated that way are
+skipped and their contents may be missing from the preview. Git candidates with
+symlinks stay suggestions without reading their targets. Mount crossings remain
+excluded. Preview checks observed metadata and content, and Git checks visible
+process working directories, but open-file activity, lock acquisition, fresh
+pressure and lease support are checked on a real attempt. An existing lease held
+by another process can reject a nonblocking proof open or receive a lease-break
+notification. Other processes and remote filesystems have their own atime
+semantics. The Git proof may write private scratch outside the scan tree.
 
 
 ## Order and evidence
@@ -60,8 +73,13 @@ concurrent changes can affect estimates.
 Providers report the matched source or artifact. Network proofs also report SHA-256. A proof
 reports content recoverability at the time checked. The public provider cannot
 promise future service availability. Local builds that depend on unavailable
-inputs, unrecognized formats, oversize files, xattrs, executable files, and
-archives that differ from their public copies all stay suggest-only.
+inputs, unrecognized formats, oversize files, and
+archives that differ from their public copies all stay suggest-only. Regular
+candidates require supported ownership, links, allocation, permissions and
+xattrs. User-set inode flags, non-default project IDs and unavailable metadata
+checks disqualify an eviction. Bytecode, Cargo and Hub require the effective
+user and group and record the original mode (0600 or 0644) and GID in the
+recipe. Downloads validates its candidate metadata against the retained copy.
 
 ## Serialization, audit and interruption
 
@@ -101,7 +119,14 @@ original name, using no-replace rename. An authorized record with both names
 absent is recorded as such. A present original and absent staged name can
 be recognized as an unstarted or rolled-back transaction. Legacy directories
 without a record, substitutions, collisions and malformed records are
-preserved for inspection. Select a root containing the original parent for
+preserved for inspection. Recovery checks the complete quarantine census
+before restoring or retiring a record. Extra entries preserve the journal
+and the rest of the quarantine. Before unlinking the sole journal, cleanup
+syncs an adjacent `.fsgc-cleanup-recipe-*` copy and removes that copy only
+after the quarantine removal is durable. A failed removal attempts to put
+the copy back under the recognized journal name; if that is unsafe or fails,
+look for the sibling recipe. Inspect orphaned receipts manually with the
+original parent and its audit. Do not remove any receipt during a run. Select a root containing the original parent for
 recovery. If the filesystem is now healthy, an explicit byte override can
 enter the recovery path. Review the report before running eviction again.
 
@@ -119,8 +144,8 @@ shared Git state throughout the operation. File leases do not make directory
 rename and unlink conditional on inode identity. Same-UID or privileged
 processes deliberately modifying directories between checks are outside the
 coordination contract. Filesystem crash durability relies on the filesystem's
-sync semantics. A crash during cleanup can leave an empty directory for
-inspection.
+sync semantics. A crash during cleanup can leave an empty quarantine and the adjacent recipe
+for inspection.
 
 Run the installed release replay on a disposable 1,000-block tmpfs with
 `CARGO_TARGET_DIR=/mnt/data/fsgc-target make rust-executor-test`. It requires
@@ -168,7 +193,9 @@ test the refusal to resume a modeled partial Git removal.
   The crate ceiling remains 16 MiB. Requests are bounded by an eight-second
   process timeout through 16 MiB and 90 seconds above it, plus one second
   for forced termination. Larger files require explicit bandwidth opt-in.
-  Each proof transfers the whole file, including in dry-run.
+  Each proof transfers the whole file, including in dry-run. After replay with
+  Cargo or the Hub client, verify the recorded digest and apply the recorded
+  mode and group to the recovered cache file as the original effective user.
 - Before eviction, fsgc acquires the Hub client's per-repo ETag download lock
   and a Linux write lease on the regular file. It hashes the file under the
   lease and rechecks the lock identity, shared-blob absence, file identity,
@@ -216,18 +243,31 @@ live ref check follows the byte comparison. A moved, deleted, private, or
 unreachable branch yields a suggestion. The branch may move after a successful
 proof. The recorded commit ID identifies the version to restore.
 
-Each attempted proof uses one of the shared `--remote-probes` slots and can make
-two timed ref queries plus one timed pack request. The pack response reserves
-up to 4 MiB plus one overflow-detection byte from `--remote-bytes`. The bound
-covers the pack response body, while the probe count and timeouts bound the
-small ref queries. The restored tree is limited to 64 MiB and 1,024 entries.
-The checked files and per-worktree metadata must have at least 60 days since
-access or modification on a filesystem that records access times and supports
-the required leases. Symlinks use modification time alone because reading the
-target string updates the link's access time. Low space and pins are checked
-again before removal.
+Each attempted proof uses one of the shared `--remote-probes` slots. It can
+send at most two protocol-v2 branch-tip POSTs and one shallow-pack POST. A
+review-only tip check uses one POST. Direct HTTPS uses the system Python TLS context, no Git config (including
+repository-local config), credentials, proxies, or redirects. The GitHub
+hostname is fixed; DNS and the system TLS trust store must be trusted. The
+hostname restriction is not an IP egress policy. The same DNS and trust-store
+assumptions apply to the public provider's allowlisted endpoints.
 
-The CLI compares the raw restored bytes, file modes, symlink targets, and
+Each filtered branch-tip response reserves 256 KiB plus one overflow-detection byte from
+`--remote-bytes`, and its runtime is capped at eight seconds plus one second
+for forced termination. The pack response reserves up to 4 MiB plus one overflow byte
+and has a twelve-second timeout plus one second for forced termination. These
+limits cover HTTP response bodies read by the application, not headers,
+framing, TLS overhead, kernel buffering, DNS activity or connection attempts.
+Oversize advertisements, unusual framing or unsupported responses leave the
+candidate in place. The restored tree is limited to 64 MiB and 1,024 entries.
+The Git proof uses a private directory under `TMPDIR` (default `/tmp`). The
+base must be reachable without symlinks and outside the scan tree. Same-device
+mount aliases are rejected. Use a trusted scratch parent; proof files can remain after an abrupt
+process kill. The bounded pack, restore, index and Git subprocesses use local
+scratch even in preview. The checkout and registration must have at least
+60 days since access or modification. Pressure, pins, metadata and real file
+leases are checked again before removal.
+
+The CLI compares the raw restored bytes, file modes, and
 directory and entry census against the worktree, and compares a copy of the
 candidate index against the independent index. Extra entries include ignored
 files and empty directories. The linked worktree must have ordinary initial
@@ -241,8 +281,9 @@ Locks, ongoing Git operations, other linked worktrees, arbitrary repository
 configuration, repository-local ignore rules, tracked `.gitignore` or
 `.gitattributes`, LFS, submodules, sparse or partial checkouts, index flags or
 extensions other than the ordinary v2 index and its rebuildable tree cache,
-nested repositories, mount crossings, hard links, extended attributes and
-special files yield suggestions. Standalone metadata can contain unique
+nested repositories, mount crossings, symlinks, hard links, extended attributes,
+non-default inode flags or project metadata, foreign UID or GID, nonstandard
+registration modes and special files yield suggestions. Standalone metadata can contain unique
 objects even at a public branch tip. This provider never removes it. Proof Git
 commands use isolated configuration, no repository hooks, and anonymous
 HTTPS. The only command against the original Git repository is normal
@@ -311,9 +352,13 @@ entire cache file in Rust. It runs from `/` with an empty environment and
 `-I -S -B`. This compiles source without running it, loading project
 configuration, processing site hooks or selecting a project interpreter.
 A source read lease and a fresh mount-scoped path lookup check that the
-same source is still present during eviction.
+same source is still present during eviction. A real plan or preview retains
+the source of every bytecode file it selects, including a source eligible for
+Downloads recovery. This protection lasts for that run only. A later run may
+select the source after the bytecode is gone. Keep source separately or pin
+its ancestor for as long as you need to replay older bytecode recipes.
 
-Save the source path, cache path, `invalidation`, `optimize` and `sha256`
+Save the source path, cache path, `invalidation`, `optimize`, `sha256`, `mode` and `gid`
 from the `evicted` line. Use the same system CPython, absolute source path,
 source bytes and, for timestamp caches, source modification time. Set the
 variables from the proof and run:
@@ -329,6 +374,8 @@ py_compile.compile(source, cfile=output, doraise=True,
                    optimize=int(level))
 ' "$source" "$work/rebuilt.pyc" "$invalidation" "$optimize" &&
 printf '%s  %s\n' "$sha256" "$work/rebuilt.pyc" | sha256sum --check &&
+chgrp -- "$gid" "$work/rebuilt.pyc" &&
+chmod -- "$mode" "$work/rebuilt.pyc" &&
 ln -T -- "$work/rebuilt.pyc" "$cache" &&
 unlink "$work/rebuilt.pyc" &&
 rmdir "$work"

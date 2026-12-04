@@ -13,7 +13,7 @@ use discovery::{Item, Kind, Tier};
 use executor::{Attempt, Policy};
 use files::Root;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -76,7 +76,12 @@ fn run(args: Args) -> io::Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_secs() as i64;
-    let root = Root::open(args.root.canonicalize()?)?;
+    let writable = args.auto && !args.dry_run;
+    let root = if writable {
+        Root::open(args.root.canonicalize()?)?
+    } else {
+        Root::open_no_symlinks(&args.root)?
+    };
     if root.path.components().any(|component| {
         component
             .as_os_str()
@@ -85,7 +90,6 @@ fn run(args: Args) -> io::Result<()> {
     }) {
         return Err(io::Error::other("scan root is within a quarantine"));
     }
-    let writable = args.auto && !args.dry_run;
     let policy = args.min_free_bytes.map_or(Policy::Percent, Policy::Bytes);
     let initial = root.space()?;
     let audit = if writable && initial.deficit(policy, true) > 0 {
@@ -121,13 +125,13 @@ fn run(args: Args) -> io::Result<()> {
             "summary skipped_inventory=true evicted=0 reason=free-space target met (entry threshold)"
         ));
     }
-    if writable || args.download_recovery_root.is_some() {
+    if writable {
         files::ignore_lease_signal();
     }
     let recovery = args
         .download_recovery_root
         .as_deref()
-        .map(|directory| downloads::Recovery::open(&root, &args.root, directory));
+        .map(|directory| downloads::Recovery::open(&root, &args.root, directory, writable));
     let mut quarantines = Vec::new();
     let mut early = BTreeMap::new();
     let mut early_verified = false;
@@ -240,6 +244,7 @@ fn run(args: Args) -> io::Result<()> {
     let mut claims = BTreeMap::new();
     let mut planned_claims = BTreeMap::new();
     let selection = scan.unranked == 0 && quarantines.is_empty();
+    let mut retained_sources = BTreeSet::new();
     for item in &scan.items {
         let available = root.space()?;
         if writable && available.deficit(policy, false) == 0 {
@@ -268,7 +273,12 @@ fn run(args: Args) -> io::Result<()> {
         };
         let evict_at = attempt.as_ref();
         let mut verified_bytes = None;
-        let proof = if item.tier == Tier::GitHub {
+        let mut source = None;
+        let proof = if retained_sources.contains(&item.path) {
+            Err(io::Error::other(
+                "retained source of bytecode selected in this run",
+            ))
+        } else if item.tier == Tier::GitHub {
             let age = providers::github_head_age(&root, &item.path, now);
             github::inspect(&root, item, now, &mut budget, args.git_quiescent, evict_at)
                 .map(|detail| format!("{detail}; HEAD age days={age:?}"))
@@ -323,6 +333,7 @@ fn run(args: Args) -> io::Result<()> {
                 if !already_reported {
                     verified_bytes = Some(proof.bytes);
                 }
+                source = proof.source;
                 proof.detail
             })
         };
@@ -386,6 +397,11 @@ fn run(args: Args) -> io::Result<()> {
             }
             Err(error) => ("suggest", error.to_string()),
         };
+        if matches!(action, "evicted" | "would-evict")
+            && let Some(source) = source
+        {
+            retained_sources.insert(source);
+        }
         if let Some(attempt) = &attempt {
             attempt.record(format_args!(
                 "result decision={action} tier={:?} path={:?} estimated_bytes={} reason={detail:?}{measurement}",

@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Preserve supported ownership and inode metadata during Rust eviction, retain selected bytecode sources for the run, and keep a durable recipe through quarantine cleanup.
+- Keep previews free of target atime changes on supported filesystems and eviction leases, and bound direct anonymous GitHub ref and pack requests.
+
 - Rust CPython eviction checks ownership and revalidates the retained source in scope through staging. It requires the compiler to return the exact bytes and reports the settings for offline replay.
 
 ### Removed

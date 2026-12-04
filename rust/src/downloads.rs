@@ -19,11 +19,16 @@ fn require(condition: bool, reason: &str) -> io::Result<()> {
 
 pub struct Recovery {
     root: Root,
-    _maintenance_lock: File,
+    _maintenance_lock: Option<File>,
 }
 
 impl Recovery {
-    pub fn open(scan: &Root, requested_scan: &Path, path: &Path) -> io::Result<Self> {
+    pub fn open(
+        scan: &Root,
+        requested_scan: &Path,
+        path: &Path,
+        writable: bool,
+    ) -> io::Result<Self> {
         let absolute = std::path::absolute(path)?;
         require(
             std::path::absolute(requested_scan)? == scan.path
@@ -40,7 +45,9 @@ impl Recovery {
                 || files::mount_id(&dir)? == files::mount_id(&scan_dir)?,
             "same-device mount alias or unsupported mount layout",
         )?;
-        let lock = files::lock_recovery_directory(&dir)?;
+        let lock = writable
+            .then(|| files::lock_recovery_directory(&dir))
+            .transpose()?;
         check_directory(&dir)?;
         Ok(Self {
             root,
@@ -67,7 +74,7 @@ impl Recovery {
 
         let name = files::name(&item.path);
         let parent = scan.parent(&item.path)?;
-        let candidate = files::open_regular(&parent, name, true)?;
+        let candidate = files::open_regular(&parent, name, evict_at.is_some())?;
         let before = candidate.metadata()?;
         require(
             before.ino() == item.inode
@@ -109,10 +116,12 @@ impl Recovery {
                 && files::plain_inode_flags(&copy),
             "retained copy is unmarked, linked, or has different ownership or metadata",
         )?;
-        let candidate_lease = Lease::acquire(&candidate, true)?;
-        let copy_lease = Lease::acquire(&copy, false)?;
+        let candidate_lease = evict_at
+            .map(|_| Lease::acquire(&candidate, true))
+            .transpose()?;
+        let copy_lease = evict_at.map(|_| Lease::acquire(&copy, false)).transpose()?;
         let source_intact = || {
-            copy_lease.intact()
+            copy_lease.as_ref().is_none_or(Lease::intact)
                 && self
                     .root
                     .still_at(&copy_path, &recovery_dir)
@@ -135,7 +144,7 @@ impl Recovery {
             "retained copy differs byte for byte",
         )?;
         require(
-            candidate_lease.intact()
+            candidate_lease.as_ref().is_none_or(Lease::intact)
                 && files::same_snapshot(&before, &candidate.metadata()?, true)
                 && source_intact(),
             "download or retained copy changed during comparison",
@@ -143,10 +152,13 @@ impl Recovery {
         let detail = format!("exact protected local copy at {copy_path:?}");
         if let Some(attempt) = evict_at {
             files::evict(scan, item, &parent, &before, attempt, &detail, || {
-                candidate_lease.intact() && candidate_ok(&before, &candidate) && source_intact()
+                candidate_lease.as_ref().is_none_or(Lease::intact)
+                    && candidate_ok(&before, &candidate)
+                    && source_intact()
             })?;
         }
         Ok(Proof {
+            source: None,
             bytes: before.len(),
             detail,
         })
@@ -166,9 +178,7 @@ fn check_directory(dir: &File) -> io::Result<()> {
 }
 
 fn candidate_ok(meta: &Metadata, file: &File) -> bool {
-    meta.uid() == unsafe { libc::geteuid() }
-        && files::ordinary(meta, file)
-        && files::plain_inode_flags(file)
+    meta.uid() == unsafe { libc::geteuid() } && files::ordinary(meta, file)
 }
 
 fn restorable_group(gid: libc::gid_t) -> io::Result<bool> {

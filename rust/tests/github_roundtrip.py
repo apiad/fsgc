@@ -100,7 +100,7 @@ def run(cli, base):
     assert "requires --git-quiescent" in scan(quiescent=False)
     assert "budget exhausted" in scan("--remote-probes", "0")
     assert "budget exhausted" in scan("--remote-bytes", "0")
-    assert "exceeds byte budget" in scan("--remote-bytes", "2")
+    assert "budget exhausted" in scan("--remote-bytes", "2")
     assert scan("--dry-run").startswith("would-evict ")
     assert linked.exists() and metadata.exists()
     # Preserve a shared-only ref, stash slot and object, including its non-remote commit.

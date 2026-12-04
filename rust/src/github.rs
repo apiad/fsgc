@@ -1,7 +1,8 @@
 use crate::discovery::{Item, pinned};
 use crate::files::{self, Lease, Root};
 use crate::providers::{
-    PublicBudget, git_command, git_dirs, git_text, github_identity, github_live_tip,
+    GIT_TIP_LIMIT, PublicBudget, git_command, git_dirs, git_text, github_identity, github_live_tip,
+    github_transport,
 };
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -33,7 +34,9 @@ fn absent(root: &Root, path: &Path) -> bool {
 }
 
 fn owned(meta: &Metadata) -> bool {
-    meta.uid() == unsafe { libc::geteuid() } && (meta.is_symlink() || meta.mode() & 0o7022 == 0)
+    meta.uid() == unsafe { libc::geteuid() }
+        && meta.gid() == unsafe { libc::getegid() }
+        && meta.mode() & 0o7022 == 0
 }
 
 fn stable(a: &Metadata, b: &Metadata) -> bool {
@@ -77,15 +80,24 @@ fn census(dir: &File, relative: &Path, entries: &mut Census) -> io::Result<()> {
         let path = relative.join(&name);
         let entry = files::open_leaf(dir, Path::new(&name))?;
         let meta = entry.metadata()?;
-        require(owned(&meta), "foreign ownership or writable by other users")?;
         require(
-            meta.is_dir() || ((meta.is_file() || meta.is_symlink()) && meta.nlink() == 1),
-            "special or hard-linked worktree entry",
+            meta.is_dir() || (meta.is_file() && meta.nlink() == 1),
+            "symlink, special or hard-linked worktree entry",
         )?;
+        require(owned(&meta), "foreign ownership or writable by other users")?;
         let local = CString::new(files::fd_path(dir).join(&name).as_os_str().as_bytes())?;
         require(
             unsafe { libc::llistxattr(local.as_ptr(), std::ptr::null_mut(), 0) } == 0,
             "extended attributes or unavailable attribute state",
+        )?;
+        let inspect = if meta.is_dir() {
+            files::open_directory(&entry)?
+        } else {
+            files::open_regular(dir, Path::new(&name), false)?
+        };
+        require(
+            stable(&meta, &inspect.metadata()?) && files::plain_inode_flags(&inspect),
+            "worktree entry changed or has unsupported inode flags or project metadata",
         )?;
         if meta.is_dir() {
             census(&entry, &path, entries)?;
@@ -106,6 +118,10 @@ fn inspect_tree(root: &Root, path: &Path) -> io::Result<Census> {
     require(
         unsafe { libc::listxattr(fd.as_ptr(), std::ptr::null_mut(), 0) } == 0,
         "directory has extended attributes or unavailable attribute state",
+    )?;
+    require(
+        files::plain_inode_flags(&files::open_directory(&dir)?),
+        "directory has unsupported inode flags or project metadata",
     )?;
     let mut entries = BTreeMap::new();
     census(&dir, Path::new(""), &mut entries)?;
@@ -265,6 +281,10 @@ impl Linked {
     fn metadata(&self, root: &Root) -> io::Result<Census> {
         let state = inspect_tree(root, &self.gitdir)?;
         for (path, meta) in &state {
+            require(
+                meta.mode() & 0o7777 == if meta.is_dir() { 0o755 } else { 0o644 },
+                "nonstandard Git registration permissions",
+            )?;
             // Newer Git creates an empty files-backend refs directory at registration.
             // Any child is still rejected by the allowlist below.
             if path == Path::new("refs") && meta.is_dir() {
@@ -358,24 +378,20 @@ fn output(cmd: &mut Command, reason: &str) -> io::Result<Vec<u8>> {
 
 fn independent_pack(link: &Linked, budget: &mut PublicBudget, proof: &Path) -> io::Result<()> {
     require(
-        budget.probes > 0 && budget.bytes > 1,
+        budget.probes > 0 && budget.bytes > 2 * (GIT_TIP_LIMIT + 1) + 1,
         "remote Git proof budget exhausted or disabled",
     )?;
     budget.probes -= 1;
     require(
-        github_live_tip(&link.url, &link.branch, &link.commit),
+        github_live_tip(&link.url, &link.branch, &link.commit, budget),
         "current GitHub branch does not match HEAD",
     )?;
-    let cap = (budget.bytes - 1).min(PACK_LIMIT);
+    let cap = (budget.bytes - (GIT_TIP_LIMIT + 1) - 1).min(PACK_LIMIT);
     budget.bytes -= cap + 1;
     let pack = tempfile::tempfile_in(proof)?;
     let mut reader = pack.try_clone()?;
     output(
-        Command::new("/usr/bin/timeout")
-            .env_clear()
-            .current_dir("/")
-            .args(["-k", "1", "12", "/usr/bin/python3", "-I", "-S", "-B", "-c"])
-            .arg(include_str!("github_pack.py"))
+        github_transport("12")
             .args([&link.url, &link.commit, &cap.to_string()])
             .stdout(Stdio::from(pack))
             .stderr(Stdio::null()),
@@ -474,10 +490,7 @@ fn restore(root: &Root, link: &Linked, proof: &Path, destination: &Path) -> io::
             .split_whitespace()
             .collect();
         require(
-            matches!(
-                fields.as_slice(),
-                ["100644" | "100755" | "120000", "blob", _, _]
-            ),
+            matches!(fields.as_slice(), ["100644" | "100755", "blob", _, _]),
             "submodules or unsupported Git modes",
         )?;
         require(
@@ -543,11 +556,6 @@ fn open_regular(root: &Root, path: &Path) -> io::Result<File> {
     files::open_regular(&root.parent(path)?, files::name(path), false)
 }
 
-fn read_link(root: &Root, path: &Path) -> io::Result<PathBuf> {
-    let parent = root.parent(path)?;
-    fs::read_link(files::fd_path(&parent).join(files::name(path)))
-}
-
 fn compare(root: &Root, path: &Path, expected: &Root, entries: &Census) -> io::Result<()> {
     let clean = inspect_tree(expected, &expected.path)?;
     require(
@@ -565,12 +573,7 @@ fn compare(root: &Root, path: &Path, expected: &Root, entries: &Census) -> io::R
             want.mode() == have.mode(),
             "worktree file type or mode differs",
         )?;
-        if want.is_symlink() {
-            require(
-                read_link(expected, &source)? == read_link(root, &local)?,
-                "symlink target differs",
-            )?;
-        } else if want.is_file() {
+        if want.is_file() {
             let mut original = open_regular(root, &local)?;
             require(
                 stable(have, &original.metadata()?),
@@ -645,17 +648,28 @@ pub fn inspect(
         item.use_known
             && item.inode == dir.ino()
             && item.change == (dir.ctime(), dir.ctime_nsec())
-            && entries.values().chain(state.values()).all(|meta| {
-                let use_time = if meta.is_symlink() {
-                    meta.mtime()
-                } else {
-                    meta.atime().max(meta.mtime())
-                };
-                now.saturating_sub(use_time) >= IDLE
-            }),
+            && entries
+                .values()
+                .chain(state.values())
+                .all(|meta| now.saturating_sub(meta.atime().max(meta.mtime())) >= IDLE),
         "unknown or recent worktree use, or scan identity changed",
     )?;
-    let temp = tempfile::tempdir()?;
+    require(
+        !observable_activity(path)? && !observable_activity(&link.gitdir)?,
+        "process is using the worktree or its metadata directory",
+    )?;
+    let scratch = Root::open_no_symlinks(&std::env::temp_dir())?;
+    let scratch_dir = scratch.directory()?;
+    let scan_dir = root.directory()?;
+    require(
+        !scratch.path.starts_with(&root.path)
+            && (scratch_dir.metadata()?.dev() != scan_dir.metadata()?.dev()
+                || files::mount_id(&scratch_dir)? == files::mount_id(&scan_dir)?),
+        "Git proof requires private scratch outside the scan scope; set TMPDIR",
+    )?;
+    let temp = tempfile::Builder::new()
+        .prefix("fsgc-git-")
+        .tempdir_in(scratch.path)?;
     let proof = temp.path().join("proof.git");
     fs::create_dir(&proof)?;
     independent_pack(&link, budget, &proof)?;
@@ -663,7 +677,7 @@ pub fn inspect(
     restore(root, &link, &proof, &destination)?;
     compare(root, path, &Root::open(destination)?, &entries)?;
     require(
-        github_live_tip(&link.url, &link.branch, &link.commit),
+        evict_at.is_some() || github_live_tip(&link.url, &link.branch, &link.commit, budget),
         "GitHub ref changed during verification",
     )?;
     let fresh = Linked::open(root, path)?;
@@ -741,7 +755,7 @@ pub fn inspect(
         let ready = (|| {
             attempt.begin(root, &recipe)?;
             require(
-                github_live_tip(&link.url, &link.branch, &link.commit)
+                github_live_tip(&link.url, &link.branch, &link.commit, budget)
                     && root.still_at(path, &parent)?
                     && root.still_at(&link.gitdir, &registration_parent)?
                     && quarantine.still_at()?
@@ -795,7 +809,7 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
-    fn compares_executable_modes_and_literal_symlink_targets() -> io::Result<()> {
+    fn preserves_checkout_metadata() -> io::Result<()> {
         let scratch = tempfile::tempdir()?;
         let root = Root::open(scratch.path().to_path_buf())?;
         let local = root.path.join("local");
@@ -804,21 +818,18 @@ mod tests {
             fs::create_dir(dir)?;
             fs::write(dir.join("tool"), b"plain data")?;
             fs::set_permissions(dir.join("tool"), fs::Permissions::from_mode(0o755))?;
-            symlink("tool", dir.join("link"))?;
         }
         fs::write(local.join(".git"), b"registration")?;
         let restored = Root::open(restored)?;
         compare(&root, &local, &restored, &inspect_tree(&root, &local)?)?;
-        fs::remove_file(local.join("link"))?;
-        symlink("./tool", local.join("link"))?;
+        symlink("tool", local.join("link"))?;
         assert!(
-            compare(&root, &local, &restored, &inspect_tree(&root, &local)?)
+            inspect_tree(&root, &local)
                 .unwrap_err()
                 .to_string()
-                .contains("symlink target differs")
+                .contains("symlink")
         );
         fs::remove_file(local.join("link"))?;
-        symlink("tool", local.join("link"))?;
         fs::set_permissions(local.join("tool"), fs::Permissions::from_mode(0o644))?;
         assert!(
             compare(&root, &local, &restored, &inspect_tree(&root, &local)?)

@@ -241,7 +241,8 @@ def local_tool_failures(cli: Path, base: Path) -> None:
         # UID 65534 differs from the effective UID used by this privileged test.
         os.chown(path, 65534, -1)
         row = line(run(cli, root, *PRESSURE), "suggest", cache)
-        assert f"{reason} is owned by another user" in row, row
+        expected = "unsupported ownership" if reason == "bytecode" else "source is owned by another user"
+        assert expected in row, row
         assert cache.read_bytes() == original
         os.chown(path, os.geteuid(), -1)
         stamp(cache, OLD, OLD)
@@ -525,7 +526,12 @@ def mount_boundary(cli: Path, base: Path) -> None:
         subprocess.run(["/usr/bin/mount", "--bind", source_cache, binding], check=True)
         try:
             assert root.stat().st_dev == mountpoint.stat().st_dev == binding.stat().st_dev
-            output = run(cli, root, "--hints", hints)
+            for path in (source, source_cache, source_cache.parent):
+                stamp(path, OLD, OLD)
+            before = [path.stat() for path in (source, source_cache, source_cache.parent)]
+            output = run(cli, root, "--hints", hints, *PRESSURE, "--dry-run")
+            for path, state in zip((source, source_cache, source_cache.parent), before, strict=True):
+                assert path.stat() == state
             assert "mount_boundaries=2" in output, output
             assert "hints_rejected=3" in output, output
             assert "foreign.cpython" not in output, output

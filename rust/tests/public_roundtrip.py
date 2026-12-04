@@ -83,7 +83,7 @@ def main(work):
     hardlink = work / "hardlink"
     os.link(weight, hardlink)
     age(weight)
-    run(hub, expected=("shared or zero blocks",))
+    run(hub, expected=("unsupported ownership, links",))
     hardlink.unlink()
     pin = weight.parent / ".fsgc-pin"
     pin.touch()
