@@ -36,6 +36,8 @@ jobs:
         run: make rust-public-test
       - name: Restore a public GitHub worktree with the installed release CLI
         run: make rust-github-test
+      - name: Restore a Download from a protected copy with the installed release CLI
+        run: make rust-downloads-test
 
   publish:
     needs: test

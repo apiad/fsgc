@@ -28,6 +28,8 @@ Put done tasks into the Archive.
 
 ## Archive
 
+- [x] Verify and reclaim inactive Rust Downloads with protected local copies. (2026-12-04) (See `plans/rust-product-protocol.md`.)
+
 - [x] Verify and restore an independently recoverable GitHub linked worktree for Rust PR #2. See `plans/rust-product-protocol.md`.
 
 - [x] Verify and restore public Cargo archives and Hugging Face model snapshot files for Rust PR #2. See `plans/rust-product-protocol.md`.

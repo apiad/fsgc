@@ -2,6 +2,7 @@
 compile_error!("Rust fsgc requires Linux");
 
 mod discovery;
+mod downloads;
 mod files;
 mod github;
 mod providers;
@@ -31,6 +32,13 @@ struct Args {
     /// Assert exclusive access to linked worktrees and shared Git state during the run
     #[arg(long, requires = "auto")]
     git_quiescent: bool,
+    /// Pinned, disjoint directory of same-name retained copies (see Downloads policy)
+    #[arg(long, requires = "auto")]
+    download_recovery_root: Option<PathBuf>,
+    /// Apparent-size floor in Downloads (bytes)
+    #[arg(long, default_value_t = 500 * 1024 * 1024,
+          value_parser = clap::value_parser!(u64).range(1..))]
+    download_min_bytes: u64,
     /// Available bytes target for the filesystem containing ROOT
     #[arg(long, default_value_t = 5 * 1024 * 1024 * 1024)]
     min_free_bytes: u64,
@@ -72,9 +80,13 @@ fn run(args: Args) -> io::Result<()> {
             "choose a scan directory below / for eviction",
         ));
     }
-    if writable {
+    if writable || args.download_recovery_root.is_some() {
         files::ignore_lease_signal();
     }
+    let recovery = args
+        .download_recovery_root
+        .as_deref()
+        .map(|directory| downloads::Recovery::open(&root, &args.root, directory));
     let initial = root.free()?;
     print(format_args!(
         "pressure available_bytes={initial} target_bytes={} below_target={}",
@@ -82,15 +94,21 @@ fn run(args: Args) -> io::Result<()> {
         initial < args.min_free_bytes
     ))?;
 
-    let mut scan = discovery::walk(&root, now, args.hints.as_deref(), |item| {
-        print(format_args!(
-            "candidate tier={:?} provider={:?} elapsed_us={} path={:?}",
-            item.tier,
-            item.label(),
-            start.elapsed().as_micros(),
-            item.path
-        ))
-    })?;
+    let mut scan = discovery::walk(
+        &root,
+        now,
+        args.hints.as_deref(),
+        args.download_min_bytes,
+        |item| {
+            print(format_args!(
+                "candidate tier={:?} provider={:?} elapsed_us={} path={:?}",
+                item.tier,
+                item.label(),
+                start.elapsed().as_micros(),
+                item.path
+            ))
+        },
+    )?;
     print(format_args!(
         "discovery candidates={} skipped={} mount_boundaries={} unranked={} shared_limit={} hints_rejected={} hints_limited={}",
         scan.candidates,
@@ -162,7 +180,9 @@ fn run(args: Args) -> io::Result<()> {
             }
             continue;
         }
-        if matches!(item.kind, Kind::Review(_)) {
+        if matches!(item.kind, Kind::Download) && item.pinned
+            || matches!(item.kind, Kind::Review(_))
+        {
             report("suggest", &review_reason(item))?;
             continue;
         }
@@ -180,7 +200,28 @@ fn run(args: Args) -> io::Result<()> {
             )?;
             continue;
         }
-        let proof = providers::inspect(&root, item, now, &mut budget, evict_at);
+        let proof = if matches!(item.kind, Kind::Download) {
+            match &recovery {
+                Some(Ok(recovery)) if args.dry_run || evict_at.is_some() => {
+                    recovery.inspect(&root, item, now, evict_at)
+                }
+                Some(Err(error)) => Err(io::Error::other(format!(
+                    "recovery scope unavailable ({error})"
+                ))),
+                _ => {
+                    let reason = if recovery.is_none() {
+                        "no protected recovery root; remote origin is suggest-only"
+                    } else if !selection {
+                        "ranked candidate limit reached, automatic selection disabled"
+                    } else {
+                        "free-space target met"
+                    };
+                    Err(io::Error::other(reason))
+                }
+            }
+        } else {
+            providers::inspect(&root, item, now, &mut budget, evict_at)
+        };
         match proof {
             Ok(proof) => {
                 print(format_args!(

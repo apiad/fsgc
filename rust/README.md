@@ -40,9 +40,9 @@ concurrent changes can affect estimates.
 | 1 | CPython bytecode | The system `/usr/bin/python3` must reproduce the entire cache file from an adjacent regular source within the scan root. Both files must belong to the effective user and be at most 2 MiB. The cache must have at least two days of inactivity. Other local build signatures stay suggest-only. |
 | 2 | Public dependencies and models | Standard crates.io Cargo archives and regular files in immutable Hugging Face model snapshots. An anonymous live HTTPS response must match the exact local bytes. These files must have at least 60 days of inactivity. |
 | 3 | GitHub code and linked worktrees | Automatic removal can verify a small, inactive, ordinary linked worktree against a fresh anonymous GitHub fetch. It requires `--git-quiescent`, space pressure, and independent recovery of the complete checkout. Standalone repositories and unsupported linked worktrees remain suggestions. |
-| 4 | Large Downloads and old archives | A large-file or age signal can justify review. The family stays suggest-only because there is no verified copy or restoration rule for the exact contents. |
+| 4 | Large Downloads and old archives | Large Downloads can be evicted after 30 days of inactivity with an exact copy in a configured protected recovery directory. Old archives discovered by age alone remain suggestions. |
 
-The supported providers emit the matched source or artifact and SHA-256. A proof
+Providers report the matched source or artifact. Network proofs also report SHA-256. A proof
 reports content recoverability at the time checked. The public provider cannot
 promise future service availability. Local builds that depend on unavailable
 inputs, unrecognized formats, oversize files, xattrs, executable files, and
@@ -272,6 +272,85 @@ trees, other interpreter versions, and nonstandard compilation options
 (such as `-X no_debug_ranges`) are outside the recipe when their bytes
 differ. Python environments and compiled build directories remain review
 suggestions.
+
+## Downloads recovery
+
+Files below a directory named `Downloads` become ordinary ranked suggestions at
+500 MiB (524288000 apparent bytes), regardless of whether a copy exists. The
+ranking still uses allocated blocks and time since access or modification.
+`--download-min-bytes` changes the size floor. Large-file discovery reads
+metadata only and runs with the regular scan limits. URLs, browser download
+records, expired links and other remote hints provide no automatic Downloads
+proof. Files picked up solely by the old-archive rule remain suggestions.
+
+To permit eviction under pressure, use `--auto --download-recovery-root DIR`.
+Without this opt-in the Downloads tier only suggests. Use a dedicated directory
+outside and separate from the scan tree, owned by the invoking user, without
+group or other write permission. Create a regular `.fsgc-pin` in it. For each
+file you want eligible, install a separately created regular copy directly in
+that directory with the same basename. The file's bytes, mode, owner, group,
+atime and mtime must match. This example uses GNU coreutils and `setfattr`.
+
+```bash
+# Prepare a protected copy and preview eviction
+mkdir -m 700 -- "$recovery"
+touch -- "$recovery/.fsgc-pin"
+cp --preserve=mode,ownership,timestamps --no-clobber -- "$download" "$recovery/"
+setfattr -n user.fsgc.recovery -v 1 -- "$recovery/$(basename -- "$download")"
+fsgc "$scan_root" --auto --download-recovery-root "$recovery" --dry-run
+```
+
+A successful preview identifies the exact protected copy. Remove `--dry-run`
+for the pressure-gated run. The download must have known access and modification
+times, both at least 30 days old, and remain unpinned and inactive. Each name
+is looked up directly. Size must match before proof reads begin. A streaming,
+byte-for-byte comparison uses fixed buffers, with at most one comparison per
+candidate. Different files with the same basename can qualify independently
+only if they match that one copy. Both files need distinct, single-link inodes,
+mode 0600 or 0644 and supported Linux inode flags. Other extended attributes,
+including ACLs, disqualify the files. Symlinks and mount crossings inside
+both trees are rejected, as are same-device roots on different mounts. Facts
+that cannot be verified leave the download as a suggestion.
+
+**Retention contract.** Keep the marked copy and its path for as long as you
+need to recover the download. The current Rust providers reject marked inodes
+as automatic eviction targets, including entries in recursively checked Git
+worktrees. This protection follows the inode even if another run scans a
+broader tree, uses another recovery directory, or omits the option. Multiple
+runs can use one copy concurrently. Contending opens can abort a proof and
+leave a file for a later retry. File leases guard the comparison and
+quarantine commit against open writers and candidate activity, and the proof
+rechecks the retained name, identity and metadata around the commit.
+
+Linux leases do not block unlink, rename, or changes to mount topology. Use
+this option only where you control the recovery directory, its ancestors and
+mounts. All recovery maintenance must cooperate by taking an exclusive
+`flock` on the recovery directory inode before changing paths, files or
+markers. Each run holds a shared lock there, and a conflicting lock leaves
+Downloads suggest-only. Keep the directory out of other cleanup tools and
+maintain the pins and markers until you no longer need to restore the files.
+This policy does not cover non-cooperating programs, privileged mutations,
+external storage failure, or removal after eviction. Use a local Linux
+filesystem with working leases, xattrs and `flock`. A copy on the same
+filesystem protects against eviction, not failure of that filesystem.
+
+Restore from the path printed in the eviction report, with the original
+parent directory in place. The command preserves the supported file metadata
+and leaves the retention marker on the recovery copy. The original inode,
+ctime, creation time and physical allocation layout are filesystem bookkeeping
+and are not recreated. Reading the retained file can update its access time.
+
+```bash
+# Restore the file without replacing an existing destination
+cp --preserve=mode,ownership,timestamps --no-clobber -- "$retained_copy" "$original_path"
+```
+
+Run `TMPDIR=/path/to/scratch make rust-downloads-test` to build and install a
+release binary in temporary storage and exercise the policy on disposable
+fixtures. The positive test uses a lowered size floor and real allocated bytes.
+The default boundary test uses sparse files to keep disk use low. Set
+`FSGC_TEST_BIND=1` to also test alias rejection in a private mount namespace
+on hosts with passwordless `sudo`.
 
 ## Transition from Python
 

@@ -24,6 +24,7 @@ pub enum Tier {
 
 #[derive(Clone, Debug)]
 pub enum Kind {
+    Download,
     Bytecode,
     Crate {
         name: String,
@@ -59,6 +60,7 @@ impl Item {
         }
         let days = match self.kind {
             Kind::Bytecode => 2,
+            Kind::Download => 30,
             Kind::Crate { .. } | Kind::Hub { .. } => 60,
             Kind::Review(_) => return Err("provider has no eviction proof"),
         };
@@ -91,6 +93,7 @@ impl Item {
     pub fn label(&self) -> &str {
         match &self.kind {
             Kind::Bytecode => "CPython bytecode",
+            Kind::Download => "Large download",
             Kind::Crate { .. } => "crates.io archive",
             Kind::Hub { .. } => "Hugging Face snapshot copy",
             Kind::Review(label) => label,
@@ -271,6 +274,7 @@ fn classify(
     meta: &Metadata,
     sigs: &Signatures,
     now: i64,
+    download_min_bytes: u64,
 ) -> Option<(Tier, Kind)> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if meta.is_dir() {
@@ -295,13 +299,17 @@ fn classify(
     if let Some(kind) = crate_archive(path).or_else(|| hub_snapshot(path)) {
         return Some((Tier::Public, kind));
     }
-    if meta.len() >= LARGE
+    if meta.len() >= download_min_bytes
+        && !path.ancestors().skip(1).any(|p| {
+            p.file_name()
+                .is_some_and(|n| n.as_bytes().starts_with(b".fsgc-quarantine-"))
+        })
         && path
             .ancestors()
             .skip(1)
             .any(|p| p.file_name().is_some_and(|n| n == "Downloads"))
     {
-        return Some((Tier::Downloads, Kind::Review("Large download".into())));
+        return Some((Tier::Downloads, Kind::Download));
     }
     let age = now.saturating_sub(meta.mtime());
     if age >= 180 * DAY
@@ -439,6 +447,7 @@ struct Discovery<'a> {
     sigs: Signatures,
     now: i64,
     records_access: bool,
+    download_min_bytes: u64,
     announced: HashMap<PathBuf, (u64, (i64, i64), Tier, String)>,
     shared: HashMap<u64, Shared>,
     scan: Scan,
@@ -495,7 +504,14 @@ impl Discovery<'_> {
         if self.announced.contains_key(path) {
             return Ok(());
         }
-        if let Some(class) = classify(path, file, meta, &self.sigs, self.now) {
+        if let Some(class) = classify(
+            path,
+            file,
+            meta,
+            &self.sigs,
+            self.now,
+            self.download_min_bytes,
+        ) {
             let item = self.item(path, meta, pinned(path), class);
             candidate(&item)?;
             self.announced.insert(
@@ -619,7 +635,14 @@ impl Discovery<'_> {
                 Ok(_) => true,
                 Err(e) => e.kind() != io::ErrorKind::NotFound,
             };
-        let class = classify(path, &dir, &meta, &self.sigs, self.now);
+        let class = classify(
+            path,
+            &dir,
+            &meta,
+            &self.sigs,
+            self.now,
+            self.download_min_bytes,
+        );
         let needs_witness = class.is_none() && self.sigs.needs_witness(path);
         let measured = class
             .map(|class| self.announce(self.item(path, &meta, pinned, class), candidate))
@@ -691,6 +714,7 @@ pub fn walk(
     root: &Root,
     now: i64,
     hints: Option<&Path>,
+    download_min_bytes: u64,
     mut candidate: impl FnMut(&Item) -> io::Result<()>,
 ) -> io::Result<Scan> {
     let mut discovery = Discovery {
@@ -698,6 +722,7 @@ pub fn walk(
         sigs: Signatures::shipped(),
         now,
         records_access: root.records_access()?,
+        download_min_bytes,
         announced: HashMap::new(),
         shared: HashMap::new(),
         scan: Scan {
@@ -806,7 +831,14 @@ pub fn walk(
         if meta.is_file() && meta.nlink() > 1 {
             discovery.record_shared(&path, &meta, frame.pinned);
         }
-        if let Some(class) = classify(&path, &file, &meta, &discovery.sigs, now) {
+        if let Some(class) = classify(
+            &path,
+            &file,
+            &meta,
+            &discovery.sigs,
+            now,
+            download_min_bytes,
+        ) {
             discovery.announce(
                 discovery.item(&path, &meta, frame.pinned, class),
                 &mut candidate,

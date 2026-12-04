@@ -49,3 +49,11 @@ rust-github-test: rust-build
 	  installed=$$(mktemp -d); trap 'rm -rf -- "$$installed"' EXIT; \
 	  install "$$target/release/fsgc" "$$installed/fsgc"; \
 	  /usr/bin/python3 rust/tests/github_roundtrip.py "$$installed/fsgc"
+
+.PHONY: rust-downloads-test
+
+rust-downloads-test: rust-build
+	@set -eu; target="$${CARGO_TARGET_DIR:-rust/target}"; \
+	  installed=$$(mktemp -d); trap 'rm -rf -- "$$installed"' EXIT; \
+	  install "$$target/release/fsgc" "$$installed/fsgc"; \
+	  /usr/bin/python3 rust/tests/downloads_roundtrip.py "$$installed/fsgc"

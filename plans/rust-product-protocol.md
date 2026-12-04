@@ -40,3 +40,10 @@ destructive operation while holding file leases. Preserve the Python package.
 - [x] Reuse GitHub discovery and live ref checks to verify a bounded independent checkout.
 - [x] Gate automatic removal to quiescent linked worktrees and preserve the common repository.
 - [x] Add an installed-CLI round trip with separate GitHub restoration and refusal cases.
+
+## Downloads stage
+
+- [x] Preserve size and recency ranking and require independently retained,
+  explicitly protected bytes for automatic eviction.
+- [x] Integrate the installed release CLI round trip and negative policy
+  cases into CI.

@@ -123,6 +123,70 @@ impl Root {
     }
 }
 
+pub fn mount_id(file: &File) -> io::Result<u64> {
+    let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_MNT_ID,
+            &mut stat,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+        return Err(io::Error::other("kernel did not report mount identity"));
+    }
+    Ok(stat.stx_mnt_id)
+}
+
+pub fn lock_recovery_directory(dir: &File) -> io::Result<File> {
+    let file = open_at(
+        dir.as_raw_fd(),
+        Path::new("."),
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        NO_XDEV | NO_SYMLINKS | BENEATH,
+    )?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } < 0 {
+        return Err(io::Error::other(
+            "recovery directory is locked for maintenance or locking is unavailable",
+        ));
+    }
+    Ok(file)
+}
+
+pub fn plain_inode_flags(file: &File) -> bool {
+    const EXTENTS: libc::c_int = 0x0008_0000;
+    const HAS_ATTR: u32 = 0x8000_0000;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FsXattr {
+        flags: u32,
+        extent_size: u32,
+        extent_count: u32,
+        project_id: u32,
+        cow_extent_size: u32,
+        padding: [u8; 8],
+    }
+    const FSGETXATTR: libc::Ioctl = libc::_IOR::<FsXattr>('X' as u32, 31);
+    let fd = file.as_raw_fd();
+    let mut flags: libc::c_int = 0;
+    // Extent layout and the presence of xattrs are filesystem bookkeeping.
+    // Reject user-settable flags, allocation hints and non-default project IDs.
+    if unsafe { libc::ioctl(fd, libc::FS_IOC_GETFLAGS, &mut flags) } < 0 || flags & !EXTENTS != 0 {
+        return false;
+    }
+    let mut fsx = FsXattr::default();
+    (unsafe { libc::ioctl(fd, FSGETXATTR, &mut fsx) }) == 0
+        && fsx.flags & !HAS_ATTR == 0
+        && fsx.extent_size == 0
+        && fsx.project_id == 0
+        && fsx.cow_extent_size == 0
+}
+
 pub fn fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
