@@ -1,13 +1,45 @@
 # Rust fsgc
 
-Build with `make rust-build` on Linux. Use Cargo's `CARGO_TARGET_DIR` to place
-builds on a separate volume. The executable is `rust/target/release/fsgc`
-when the variable is unset. Run `fsgc ROOT` for suggestions,
-`fsgc ROOT --auto --dry-run` for an explained pressure plan, or
-`fsgc ROOT --auto` for permanent eviction of eligible files under pressure.
+## Install and run
+
+Use a current stable Rust toolchain with Rust 2024 edition support and a
+system linker. Run these commands from a full source checkout on Linux 5.6
+or newer with procfs and available `openat2` syscalls.
+
+```bash
+cargo install --locked --path rust
+```
+
+Cargo installs the command as `fsgc`. If you also use the Python command of
+the same name, install to a scoped directory and invoke the full path.
+
+```bash
+install_root="$PWD/rust/target/installed"
+cargo install --locked --path rust --root "$install_root"
+cli="$install_root/bin/fsgc"
+"$cli" --help
+"$cli" .
+"$cli" . --auto --dry-run --remote-probes 0
+```
+
+Rust accepts `fsgc [ROOT]`, with `.` as the default. The Python CLI uses
+`fsgc scan`. Rust's default mode gives suggestions. `--auto --dry-run`
+explains the pressure plan. `--auto` enables permanent eviction of verified
+candidates under pressure. Run as the user whose data is being managed.
+
+The bytecode and public HTTPS providers use system `/usr/bin/python3` and
+GNU `/usr/bin/timeout`. The GitHub provider also needs `/usr/bin/git`.
+Use the Cargo or Hugging Face client to replay their cached artifacts.
+Preparing protected Downloads copies uses GNU coreutils and the `setfattr` utility to set the required
+marker. Missing provider tools or
+unsupported filesystem features leave affected candidates in place.
+Development targets use `make`; some fixtures additionally need `uv`,
+`strace`, `chattr`, `lsattr`, a C compiler, CPython's `venv` module,
+and passwordless `sudo` with private namespace support.
+
 Automatic eviction enters only when the filesystem containing ROOT has
 strictly less than 10% available to an unprivileged user, using Linux
-`f_bavail / f_blocks`. It exits before inventory at or above 10%. After
+`f_bavail / f_blocks`. A real automatic run exits before inventory at or above 10%. After
 entry it stops at 12% or above, with measurements before each commit and
 after each provider returns and releases its file descriptors. Integer block
 arithmetic determines both boundaries. An explicit `--min-free-bytes N`
@@ -149,12 +181,11 @@ sync semantics. A crash during cleanup can leave an empty quarantine and the adj
 for inspection.
 
 Run the installed release replay on a disposable 1,000-block tmpfs with
-`CARGO_TARGET_DIR=/mnt/data/fsgc-target make rust-executor-test`. It requires
+`make rust-executor-test`. It requires
 Linux, passwordless sudo for a private mount namespace, and strace. The
 executor itself runs under the invoking non-root UID in that test. Set
 `FSGC_GIT_CRASH_TEST=1` when running `make rust-github-test` to also kill
-the installed CLI at the Git intent and completed removal boundaries and
-test the refusal to resume a modeled partial Git removal.
+the installed CLI at all five deterministic Git interruption boundaries.
 
 
 ## Public artifact recovery
@@ -208,9 +239,7 @@ test the refusal to resume a modeled partial Git removal.
 Run the installed release CLI round trip with separate disposable caches:
 
 ```bash
-mkdir -p /mnt/data/fsgc-public-tmp
-TMPDIR=/mnt/data/fsgc-public-tmp CARGO_TARGET_DIR=/mnt/data/fsgc-build \
-  make rust-check rust-test rust-public-test
+make rust-check rust-test rust-public-test
 ```
 
 The live test downloads a 520,212-byte pinned model weight and a small
@@ -313,7 +342,7 @@ configuration, or object-store overrides.
 url=https://github.com/octocat/Hello-World.git
 ref=refs/heads/master
 commit=7fd1a60b01f91b314f59955a4e4d4e80d8edf11d
-restored=$(mktemp -d /mnt/data/fsgc-restore.XXXXXX)
+restored=$(mktemp -d)
 anon_git() {
   env -i GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
     GIT_ATTR_NOSYSTEM=1 /usr/bin/git -c credential.helper= \
@@ -335,7 +364,7 @@ To build and test an installed release CLI on a disposable real GitHub
 checkout, run from the repository root:
 
 ```bash
-CARGO_TARGET_DIR=/mnt/data/fsgc-git-build TMPDIR=/mnt/data make rust-github-test
+FSGC_GIT_CRASH_TEST=1 make rust-github-test
 ```
 
 The test ages the disposable worktree and its metadata, verifies dry-run and
@@ -498,9 +527,8 @@ during traversal.
 The walk opens entries below ROOT without following symlinks or crossing
 mounts, including same-device binds. Selecting a bind mount as ROOT scans
 that mount. The directory stream keeps at most 16 active frames and resumes
-deeper parent directories using Linux directory offsets. It prefers
-`O_NOATIME` and falls back to ordinary directory reads when the caller
-lacks that permission. The `discovery` line reports inaccessible entries,
+deeper parent directories using Linux directory offsets. Directory enumeration requires
+`O_NOATIME`. A directory that cannot be opened this way is skipped. The `discovery` line reports inaccessible entries,
 mount boundaries, and incomplete ranking or hardlink tracking. After
 16,384 candidate records the scan continues streaming matches, reports the
 remaining count as `unranked`, and disables automatic selection. After
@@ -521,12 +549,14 @@ cargo test --locked --manifest-path rust/Cargo.toml --test protocol -- --include
 
 To verify local eviction and replay with the installed release binary, run
 from the repository root. The fixture uses CPython with the `venv` module
-and a C compiler and creates a private tree under `/mnt/data`.
+and a C compiler and creates a private tree under the system temporary
+directory. Set `TMPDIR` to an existing scratch directory on a suitable local
+filesystem if the system temporary filesystem lacks the needed features.
 
 ```bash
-export CARGO_TARGET_DIR=/mnt/data/fsgc-build TMPDIR=/mnt/data
-cargo install --locked --path rust --root /mnt/data/fsgc-local-release
-cli=/mnt/data/fsgc-local-release/bin/fsgc
+install_root="$PWD/rust/target/installed"
+cargo install --locked --path rust --root "$install_root"
+cli="$install_root/bin/fsgc"
 python3 rust/tests/installed_scan.py "$cli" --local-only
 ```
 
@@ -548,11 +578,9 @@ acceptance fixtures against an installed binary. The mount-only command
 requires mount privileges and creates both binds in a private namespace.
 
 ```bash
-export CARGO_TARGET_DIR=/mnt/data/fsgc-scan-target TMPDIR=/mnt/data
-cargo install --locked --debug --path rust --root /mnt/data/fsgc-scan-installed
-python3 rust/tests/installed_scan.py /mnt/data/fsgc-scan-installed/bin/fsgc
+python3 rust/tests/installed_scan.py "$cli"
 sudo -n unshare --mount --propagation private python3 rust/tests/installed_scan.py \
-  /mnt/data/fsgc-scan-installed/bin/fsgc --mount-only
+  "$cli" --mount-only
 ```
 
 Normal review can verify the first eligible CPython bytecode candidate during
@@ -569,13 +597,14 @@ equality at the cache-directory level and reports native Rust counts alongside
 Python proposal item counts.
 
 ```bash
-python3 rust/bench/latency.py --rust /mnt/data/installed/bin/fsgc \
-  --before /mnt/data/baseline/bin/fsgc --python .venv/bin/python \
-  --scratch /mnt/data --logs /mnt/data/fsgc-latency-logs --fixture wide-deep \
-  --trials 3 > /mnt/data/fsgc-latency.csv
+scratch=$(mktemp -d)
+python3 rust/bench/latency.py --rust "$cli" --python .venv/bin/python \
+  --scratch "$scratch" --logs "$scratch/logs" --fixture wide-deep \
+  --trials 3 > "$scratch/latency.csv"
 ```
 
-Omit `--fixture` for the ordinary tree and `--before` to skip the baseline. Pass
+Omit `--fixture` for the ordinary tree. To compare a baseline, supply its
+installed executable with `--before`. Pass
 `--trace-network --trials 1` for a separate syscall audit. Trace overhead affects
 timings. Pass `--real-root` for review of a bounded existing path, with Python's
 trail disabled and Rust hints omitted.

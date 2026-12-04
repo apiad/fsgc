@@ -560,7 +560,7 @@ def main() -> None:
         "--local-tool-failures", action="store_true", help="requires root and mount namespaces"
     )
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="fsgc-installed-", dir=os.environ.get("TMPDIR", "/mnt/data")) as tmp:
+    with tempfile.TemporaryDirectory(prefix="fsgc-installed-") as tmp:
         base = Path(tmp)
         if args.stream_only:
             streaming(args.cli.resolve(), base)

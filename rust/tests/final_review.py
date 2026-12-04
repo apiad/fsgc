@@ -351,7 +351,7 @@ def main():
     cases.update({f"git-{mode}": lambda cli, base, mode=mode: git_scope(cli, base, mode)
                   for mode in ("flags", "gid", "scratch", "symlink", "transport-budget")})
     for key in args.cases or cases:
-        with tempfile.TemporaryDirectory(prefix=f"fsgc-{key}-", dir=os.environ.get("TMPDIR", "/mnt/data")) as tmp:
+        with tempfile.TemporaryDirectory(prefix=f"fsgc-{key}-") as tmp:
             cases[key](args.cli.resolve(), Path(tmp))
         print(f"passed {key}")
 

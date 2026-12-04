@@ -91,20 +91,21 @@ MIT — see [LICENSE](LICENSE).
 
 ## Rust CLI preview
 
-Build the unpublished Rust crate from the full checkout with a current stable
-Rust toolchain. The review fixtures were tested with Rust 1.96 on x86-64 Linux
-6.8 and ext4. The CLI requires Linux `openat2` and procfs, and the proof
-providers use `/usr/bin/python3`, `/usr/bin/git` and GNU `/usr/bin/timeout`.
-Eviction also depends on the filesystem's metadata, locking and durability
-features. The Python package and its installed command remain available.
-Both executables are named `fsgc`, so use the Rust binary's full path during
-verification.
+Install the unpublished Linux Rust CLI from a full source checkout with a
+current stable Rust toolchain. From the repository root, use
+`cargo install --locked --path rust` to install `fsgc` into Cargo's bin
+directory. The Python CLI also installs a command named `fsgc`. Keep both
+available by giving Rust a separate install directory and using its full path.
 
 ```bash
-CARGO_TARGET_DIR=/mnt/data/fsgc-build make rust-build
-/mnt/data/fsgc-build/release/fsgc ~/projects
-/mnt/data/fsgc-build/release/fsgc ~/.cargo --auto --dry-run --min-free-bytes 5368709120
+install_root="$PWD/rust/target/installed"
+cargo install --locked --path rust --root "$install_root"
+cli="$install_root/bin/fsgc"
+"$cli" --help
+"$cli" . --auto --dry-run --remote-probes 0
 ```
 
-See the [Rust CLI guide](rust/README.md) for proof rules, pressure handling, and
-measurements.
+Rust takes the scan directory as a positional argument, which defaults to the
+current directory. The Python entry point is `fsgc scan`. See the
+[Rust CLI guide](rust/README.md) for requirements, pressure thresholds,
+provider limits and recovery instructions.
