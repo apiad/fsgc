@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import sys
 import time
 from collections import deque
 from pathlib import Path
@@ -394,6 +395,9 @@ def scan(
             ),
         ),
     ] = 30.0,
+    auto: Annotated[
+        bool, typer.Option("--auto", help="Check filesystem pressure and report managed outputs.")
+    ] = False,
     full: Annotated[
         bool,
         typer.Option(
@@ -405,6 +409,21 @@ def scan(
     """
     Scans a directory for garbage and proposes collection.
     """
+    if auto:
+        if not dry_run:
+            raise typer.BadParameter("--auto requires --dry-run.")
+        if sys.platform != "linux":
+            raise typer.BadParameter("--auto requires Linux.")
+        from fsgc.auto import report
+
+        try:
+            for line in report(path):
+                typer.echo(line)
+        except (OSError, ValueError, RuntimeError) as error:
+            typer.echo(f"Automatic dry run failed: {error}", err=True)
+            raise typer.Exit(1) from error
+        return
+
     if full and budget != 30.0:
         raise typer.BadParameter(
             "--full and --budget are mutually exclusive (use one or the other)."
@@ -540,7 +559,11 @@ def run() -> None:
     """
     Entry point for the CLI.
     """
-    app()
+    args = sys.argv[1:]
+    if args and args[0] in {"--auto", "--dry-run"} and "--auto" in args:
+        app(args=["scan", *args])
+    else:
+        app()
 
 
 if __name__ == "__main__":
