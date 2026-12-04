@@ -558,7 +558,7 @@ impl Discovery<'_> {
                 if line.is_empty()
                     || !relative
                         .components()
-                        .all(|c| matches!(c, Component::Normal(n) if n != ".git"))
+                        .all(|c| matches!(c, Component::Normal(n) if n != ".git" && !n.as_bytes().starts_with(files::QUARANTINE.as_bytes())))
                 {
                     self.scan.hints_rejected += 1;
                     continue;
@@ -608,6 +608,9 @@ impl Discovery<'_> {
                 let Ok(Some(name)) = entries.next() else {
                     break;
                 };
+                if name.as_bytes().starts_with(files::QUARANTINE.as_bytes()) {
+                    continue;
+                }
                 if name == ".git" {
                     continue;
                 }
@@ -716,6 +719,7 @@ pub fn walk(
     hints: Option<&Path>,
     download_min_bytes: u64,
     mut candidate: impl FnMut(&Item) -> io::Result<()>,
+    mut quarantine: impl FnMut(PathBuf),
 ) -> io::Result<Scan> {
     let mut discovery = Discovery {
         root,
@@ -788,6 +792,10 @@ pub fn walk(
                 continue;
             }
         };
+        if name.as_bytes().starts_with(files::QUARANTINE.as_bytes()) {
+            quarantine(path.join(&name));
+            continue;
+        }
         if name == ".git" {
             continue;
         }

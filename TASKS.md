@@ -15,7 +15,6 @@ Put done tasks into the Archive.
 ---
 
 ## Active Tasks
-
 - [ ] Update PyPI trusted-publisher config from `apiad/gc` → `apiad/fsgc` before the next release (https://pypi.org/manage/project/fsgc/settings/publishing/). The GitHub redirect keeps clones working but `uv publish` will fail OIDC verification on the next tag until this is changed. (See `know-how/releasing.md`.)
 
 ### Sweep safety + speed (from 2026-06-08 audit)
@@ -27,6 +26,8 @@ Put done tasks into the Archive.
 ---
 
 ## Archive
+
+- [x] Complete the Rust pressure executor and installed release acceptance checks.
 
 - [x] Verify and reclaim inactive Rust Downloads with protected local copies. (2026-12-04) (See `plans/rust-product-protocol.md`.)
 

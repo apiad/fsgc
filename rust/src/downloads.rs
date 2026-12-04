@@ -53,7 +53,7 @@ impl Recovery {
         scan: &Root,
         item: &Item,
         now: i64,
-        evict_at: Option<u64>,
+        evict_at: Option<&crate::executor::Attempt<'_>>,
     ) -> io::Result<Proof> {
         item.eligibility(now).map_err(io::Error::other)?;
         require(
@@ -140,14 +140,15 @@ impl Recovery {
                 && source_intact(),
             "download or retained copy changed during comparison",
         )?;
-        if let Some(target) = evict_at {
-            files::evict(scan, item, &parent, &before, target, || {
+        let detail = format!("exact protected local copy at {copy_path:?}");
+        if let Some(attempt) = evict_at {
+            files::evict(scan, item, &parent, &before, attempt, &detail, || {
                 candidate_lease.intact() && candidate_ok(&before, &candidate) && source_intact()
             })?;
         }
         Ok(Proof {
             bytes: before.len(),
-            detail: format!("exact protected local copy at {copy_path:?}"),
+            detail,
         })
     }
 }

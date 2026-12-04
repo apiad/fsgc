@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import signal
 import subprocess
 import sys
 import tempfile
@@ -122,6 +123,50 @@ def run(cli, base):
     assert git("-C", main, "rev-parse", "refs/stash") == unique
     assert (store / "logs/refs/stash").read_bytes() == stash_log
     assert git("-C", main, "cat-file", "-t", unique) == "commit"
+
+    if os.environ.get("FSGC_GIT_CRASH_TEST") == "1":
+        args = [cli, scope, "--auto", "--min-free-bytes", "18446744073709551615",
+                "--git-quiescent"]
+        env = {**ENV, "TMPDIR": str(base)}
+        for record, absent, message in (
+            ("intent", False, "Git removal had no durable authorization"),
+            ("authorized", False, "interrupted Git removal"),
+            ("authorized", True, "Git checkout and registration absent"),
+        ):
+            add()
+            age(linked, metadata)
+            with subprocess.Popen(
+                ["strace", "-D", "-qq", "-e", "inject=fsync:delay_exit=1s:when=1+1",
+                 "-o", base / f"git-{record}.trace", *args],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as process:
+                deadline = time.monotonic() + 40
+                while not (list(scope.glob(f".fsgc-quarantine-*/{record}"))
+                           and linked.exists() != absent and metadata.exists() != absent):
+                    assert process.poll() is None, process.communicate()
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                os.kill(process.pid, signal.SIGKILL)
+                process.communicate(timeout=10)
+                assert process.returncode == -signal.SIGKILL
+            partial = record == "authorized" and not absent
+            if partial:
+                # Model Git having unlinked one file before an interrupted remove.
+                (linked / "README").unlink()
+            restart = subprocess.run(args, env=env, text=True, timeout=15, capture_output=True)
+            assert (restart.returncode != 0) == partial, restart
+            assert message in restart.stdout and "restart recovery only" in restart.stdout, restart
+            journals = list(scope.glob(".fsgc-quarantine-*"))
+            if partial:
+                assert len(journals) == 1 and not (linked / "README").exists()
+                journals[0].rename(base / "retained-partial-journal")
+            else:
+                assert not journals
+            assert linked.exists() != absent and metadata.exists() != absent
+            assert git("-C", main, "rev-parse", "refs/heads/local-only") == unique
+            print(f"Git restart: {message}; shared refs retained", flush=True)
+            if not absent:
+                discard()
 
     # No local clone, alternates or copied metadata. Fetch the named public ref.
     restored = base / "restored"

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rust automatic eviction enters below 10% available blocks, stops at 12%, and serializes and audits commits per UID and volume. Interrupted authorized operations leave durable recovery records.
+
 - Rust can reclaim inactive large Downloads under pressure when an opt-in protected directory retains an exact independent copy.
 
 - Rust can verify and remove an inactive, quiescent GitHub linked worktree under space pressure while retaining the shared Git repository. Standalone repositories remain suggestions.

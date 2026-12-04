@@ -47,3 +47,9 @@ destructive operation while holding file leases. Preserve the Python package.
   explicitly protected bytes for automatic eviction.
 - [x] Integrate the installed release CLI round trip and negative policy
   cases into CI.
+
+## Execute stage
+
+- [x] Apply integer filesystem pressure thresholds and retain the explicit byte override.
+- [x] Serialize mutations, audit decisions and recover durable quarantines conservatively.
+- [x] Verify installed release fixtures and provider round trips locally.

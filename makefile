@@ -57,3 +57,14 @@ rust-downloads-test: rust-build
 	  installed=$$(mktemp -d); trap 'rm -rf -- "$$installed"' EXIT; \
 	  install "$$target/release/fsgc" "$$installed/fsgc"; \
 	  /usr/bin/python3 rust/tests/downloads_roundtrip.py "$$installed/fsgc"
+
+.PHONY: rust-executor-test
+
+rust-executor-test: rust-build
+	@set -eu; target="$${CARGO_TARGET_DIR:-rust/target}"; \
+	  installed=$$(mktemp -d "$$PWD/fsgc-test.XXXXXXXX"); trap 'rm -rf -- "$$installed"' EXIT; \
+	  install "$$target/release/fsgc" "$$installed/fsgc"; \
+	  test_dir=$$(mktemp -d "$$PWD/fsgc-test.XXXXXXXX"); trap 'rm -rf -- "$$installed" "$$test_dir"' EXIT; \
+	  sudo -n unshare --mount --propagation private /bin/bash \
+	    "$$PWD/rust/tests/executor_volume.sh" "$$installed/fsgc" \
+	    "$$PWD/rust/tests/executor_volume.py" "$$(id -u)" "$$(id -g)" "$$test_dir"

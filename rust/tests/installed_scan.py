@@ -494,11 +494,13 @@ def git_scope(cli: Path, base: Path) -> None:
     config = metadata / "config"
     config.write_text('[remote "origin"]\n  url = https://github.com/example/example.git\n')
     flags = ("--auto", "--dry-run", "--remote-probes", "1")
-    assert "unsupported branch name" in line(run(cli, root, *flags), "suggest", root)
+    report = line(run(cli, root, *flags), "suggest", root)
+    assert "standalone checkout" in report and "live anonymous" not in report, report
     external = base / "git-config-outside"
     config.rename(external)
     config.symlink_to(external)
-    assert "origin unknown" in line(run(cli, root, *flags), "suggest", root)
+    report = line(run(cli, root, *flags), "suggest", root)
+    assert "standalone checkout" in report and "live anonymous" not in report, report
 
 
 def mount_boundary(cli: Path, base: Path) -> None:

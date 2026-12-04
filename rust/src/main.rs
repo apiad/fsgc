@@ -3,13 +3,16 @@ compile_error!("Rust fsgc requires Linux");
 
 mod discovery;
 mod downloads;
+mod executor;
 mod files;
 mod github;
 mod providers;
 
 use clap::Parser;
 use discovery::{Item, Kind, Tier};
+use executor::{Attempt, Policy};
 use files::Root;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -39,9 +42,9 @@ struct Args {
     #[arg(long, default_value_t = 500 * 1024 * 1024,
           value_parser = clap::value_parser!(u64).range(1..))]
     download_min_bytes: u64,
-    /// Available bytes target for the filesystem containing ROOT
-    #[arg(long, default_value_t = 5 * 1024 * 1024 * 1024)]
-    min_free_bytes: u64,
+    /// Override both pressure thresholds with one available-byte boundary (0 disables entry)
+    #[arg(long)]
+    min_free_bytes: Option<u64>,
     /// Maximum anonymous origin probes per run
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u64).range(0..=16))]
     remote_probes: u64,
@@ -74,10 +77,48 @@ fn run(args: Args) -> io::Result<()> {
         .map_err(io::Error::other)?
         .as_secs() as i64;
     let root = Root::open(args.root.canonicalize()?)?;
+    if root.path.components().any(|component| {
+        component
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(files::QUARANTINE.as_bytes())
+    }) {
+        return Err(io::Error::other("scan root is within a quarantine"));
+    }
     let writable = args.auto && !args.dry_run;
-    if writable && root.path == std::path::Path::new("/") {
-        return Err(io::Error::other(
-            "choose a scan directory below / for eviction",
+    let policy = args.min_free_bytes.map_or(Policy::Percent, Policy::Bytes);
+    let initial = root.space()?;
+    let audit = if writable && initial.deficit(policy, true) > 0 {
+        if root.path == std::path::Path::new("/") {
+            return Err(io::Error::other(
+                "choose a scan directory below / for eviction",
+            ));
+        }
+        Some(root.lock_volume()?)
+    } else {
+        None
+    };
+    let initial = if audit.is_some() {
+        root.space()?
+    } else {
+        initial
+    };
+    let entered = args.auto && initial.deficit(policy, true) > 0;
+    let budget_bytes = initial.deficit(policy, false);
+    print(format_args!(
+        "pressure available_bytes={} available_blocks={} total_blocks={} block_bytes={} policy={} entered={entered} target_deficit_bytes={budget_bytes}",
+        initial.bytes(),
+        initial.available,
+        initial.total,
+        initial.unit,
+        args.min_free_bytes.map_or_else(
+            || "enter<10%,stop>=12%".into(),
+            |n| format!("byte_override={n}")
+        ),
+    ))?;
+    if writable && !entered {
+        return print(format_args!(
+            "summary skipped_inventory=true evicted=0 reason=free-space target met (entry threshold)"
         ));
     }
     if writable || args.download_recovery_root.is_some() {
@@ -87,12 +128,7 @@ fn run(args: Args) -> io::Result<()> {
         .download_recovery_root
         .as_deref()
         .map(|directory| downloads::Recovery::open(&root, &args.root, directory));
-    let initial = root.free()?;
-    print(format_args!(
-        "pressure available_bytes={initial} target_bytes={} below_target={}",
-        args.min_free_bytes,
-        initial < args.min_free_bytes
-    ))?;
+    let mut quarantines = Vec::new();
 
     let mut scan = discovery::walk(
         &root,
@@ -108,7 +144,40 @@ fn run(args: Args) -> io::Result<()> {
                 item.path
             ))
         },
+        |path| quarantines.push(path),
     )?;
+    if !quarantines.is_empty() {
+        let mut unresolved = 0;
+        for path in &quarantines {
+            let outcome = if audit.is_some() {
+                files::recover(&root, path)
+            } else {
+                Ok("review retained quarantine")
+            };
+            let detail = match outcome {
+                Ok(detail) => detail.to_owned(),
+                Err(error) => {
+                    unresolved += 1;
+                    error.to_string()
+                }
+            };
+            print(format_args!("quarantine path={path:?} outcome={detail:?}"))?;
+        }
+        if audit.is_some() {
+            print(format_args!(
+                "summary evicted=0 quarantines={} unresolved={unresolved} remaining_deficit_bytes={} reason=restart recovery only",
+                quarantines.len(),
+                root.space()?.deficit(policy, false),
+            ))?;
+            return if unresolved == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::other(
+                    "inspect retained quarantines before retrying",
+                ))
+            };
+        }
+    }
     print(format_args!(
         "discovery candidates={} skipped={} mount_boundaries={} unranked={} shared_limit={} hints_rejected={} hints_limited={}",
         scan.candidates,
@@ -134,59 +203,54 @@ fn run(args: Args) -> io::Result<()> {
         bytes: args.remote_bytes,
     };
     let mut evicted = 0;
+    let mut planned = 0u128;
     let mut claims = BTreeMap::new();
+    let mut planned_claims = BTreeMap::new();
+    let selection = scan.unranked == 0 && quarantines.is_empty();
     for item in &scan.items {
-        let available = root.free()?;
-        let pressure = available < args.min_free_bytes;
-        let selection = scan.unranked == 0;
-        let evict_at = (writable && pressure && selection).then_some(args.min_free_bytes);
+        let available = root.space()?;
+        if writable && available.deficit(policy, false) == 0 {
+            break;
+        }
+        let attempt = audit.as_ref().filter(|_| selection).map(|audit| Attempt {
+            policy,
+            audit,
+            path: &item.path,
+            estimated: item.blocks,
+            before: Cell::new(None),
+            fatal: Cell::new(false),
+            committed: Cell::new(false),
+        });
         let incremental = discovery::incremental(item, &mut claims);
         let recency = if !item.use_known {
             "unknown".into()
         } else {
             format!("atime={},mtime={}", item.atime, item.mtime)
         };
-        let report = |action: &str, detail: &str| {
+        let report = |action: &str, detail: &str, model: u64, measurement: &str| {
             print(format_args!(
-                "{action} tier={:?} estimated_bytes={} incremental_bytes={incremental} use={} path={:?} reason={detail}",
+                "{action} tier={:?} estimated_bytes={} incremental_bytes={incremental} model_bytes={model} use={} path={:?} reason={detail}{measurement}",
                 item.tier, item.blocks, recency, item.path
             ))
         };
-        if item.tier == Tier::GitHub {
+        let evict_at = attempt.as_ref();
+        let mut verified_bytes = None;
+        let proof = if item.tier == Tier::GitHub {
             let age = providers::github_head_age(&root, &item.path, now);
-            match github::inspect(&root, item, now, &mut budget, args.git_quiescent, evict_at) {
-                Ok(detail) => {
-                    let action = if evict_at.is_some() {
-                        evicted += 1;
-                        "evicted"
-                    } else if args.dry_run && pressure && selection {
-                        "would-evict"
-                    } else {
-                        "suggest"
-                    };
-                    report(action, &format!("{detail}; HEAD age days={age:?}"))?;
-                }
-                Err(error) => {
+            github::inspect(&root, item, now, &mut budget, args.git_quiescent, evict_at)
+                .map(|detail| format!("{detail}; HEAD age days={age:?}"))
+                .map_err(|error| {
                     let tip = (!args.git_quiescent)
                         .then(|| providers::github_review_tip(&root, &item.path, &mut budget))
-                        .flatten();
-                    let mut reason = format!("HEAD age days={age:?}; {error}");
-                    if let Some(tip) = tip {
-                        reason.push_str("; ");
-                        reason.push_str(&tip);
-                    }
-                    report("suggest", &reason)?;
-                }
-            }
-            continue;
-        }
-        if matches!(item.kind, Kind::Download) && item.pinned
+                        .flatten()
+                        .unwrap_or_default();
+                    io::Error::other(format!("HEAD age days={age:?}; {error} {tip}"))
+                })
+        } else if matches!(item.kind, Kind::Download) && item.pinned
             || matches!(item.kind, Kind::Review(_))
         {
-            report("suggest", &review_reason(item))?;
-            continue;
-        }
-        if args.git_quiescent
+            Err(io::Error::other(review_reason(item)))
+        } else if args.git_quiescent
             && item
                 .path
                 .ancestors()
@@ -194,84 +258,124 @@ fn run(args: Args) -> io::Result<()> {
                 .take_while(|p| p.starts_with(&root.path))
                 .any(|p| std::fs::symlink_metadata(p.join(".git")).is_ok())
         {
-            report(
-                "suggest",
+            Err(io::Error::other(
                 "inside Git checkout selected for whole-worktree evaluation",
-            )?;
-            continue;
-        }
-        let proof = if matches!(item.kind, Kind::Download) {
-            match &recovery {
-                Some(Ok(recovery)) if args.dry_run || evict_at.is_some() => {
-                    recovery.inspect(&root, item, now, evict_at)
-                }
-                Some(Err(error)) => Err(io::Error::other(format!(
-                    "recovery scope unavailable ({error})"
-                ))),
-                _ => {
-                    let reason = if recovery.is_none() {
-                        "no protected recovery root; remote origin is suggest-only"
-                    } else if !selection {
-                        "ranked candidate limit reached, automatic selection disabled"
-                    } else {
-                        "free-space target met"
-                    };
-                    Err(io::Error::other(reason))
-                }
-            }
+            ))
         } else {
-            providers::inspect(&root, item, now, &mut budget, evict_at)
-        };
-        match proof {
-            Ok(proof) => {
-                print(format_args!(
-                    "verified bytes={} elapsed_us={} path={:?} proof={}",
-                    proof.bytes,
-                    start.elapsed().as_micros(),
-                    item.path,
-                    proof.detail
-                ))?;
-                if evict_at.is_some() {
-                    evicted += 1;
-                    let after = root.free()?;
-                    report(
-                        "evicted",
-                        &format!("{}; available_bytes_after={after}", proof.detail),
-                    )?;
-                } else {
-                    let action = if args.dry_run && pressure && selection {
-                        "would-evict"
-                    } else {
-                        "suggest"
-                    };
-                    report(
-                        action,
-                        &format!(
-                            "{}; verified_bytes={} elapsed_us={}{}",
-                            proof.detail,
-                            proof.bytes,
-                            start.elapsed().as_micros(),
-                            if action == "would-evict" {
-                                "; eviction requires fresh pin and pressure checks and file leases"
-                            } else if !selection {
-                                "; ranked candidate limit reached, automatic selection disabled"
-                            } else if args.auto {
-                                "; free-space target met"
-                            } else {
-                                ""
-                            }
-                        ),
-                    )?;
+            let proof = if matches!(item.kind, Kind::Download) {
+                match &recovery {
+                    Some(Ok(recovery)) if args.dry_run || evict_at.is_some() => {
+                        recovery.inspect(&root, item, now, evict_at)
+                    }
+                    Some(Err(error)) => Err(io::Error::other(format!(
+                        "recovery scope unavailable ({error})"
+                    ))),
+                    _ => Err(io::Error::other(
+                        "no eligible protected recovery root; remote origin is suggest-only",
+                    )),
                 }
+            } else {
+                providers::inspect(&root, item, now, &mut budget, evict_at)
+            };
+            proof.map(|proof| {
+                verified_bytes = Some(proof.bytes);
+                proof.detail
+            })
+        };
+        let before = attempt.as_ref().and_then(|a| a.before.get());
+        let after = if attempt.is_some() {
+            Some(root.space()?)
+        } else {
+            None
+        };
+        let measurement = match (before.or(attempt.as_ref().map(|_| available)), after) {
+            (Some(before), Some(after)) => {
+                let b = before.bytes();
+                let a = after.bytes();
+                let delta = if a >= b {
+                    format!("+{}", a - b)
+                } else {
+                    format!("-{}", b - a)
+                };
+                format!(
+                    " available_bytes_before={b} available_bytes_after={a} observed_delta_bytes={delta}"
+                )
             }
-            Err(error) => report("suggest", &error.to_string())?,
+            _ => String::new(),
+        };
+        let mut model = 0;
+        let (action, detail) = match proof {
+            Ok(detail) if before.is_some() => {
+                evicted += 1;
+                ("evicted", detail)
+            }
+            Ok(detail) if args.dry_run && entered && selection && planned < budget_bytes => {
+                model = discovery::incremental(item, &mut planned_claims);
+                planned += u128::from(model);
+                (
+                    "would-evict",
+                    format!("{detail}; estimate only, requires fresh pressure and provider checks"),
+                )
+            }
+            Ok(detail) => {
+                let reason = if !selection {
+                    "automatic selection disabled"
+                } else if args.dry_run && entered {
+                    "estimated budget covered"
+                } else if args.auto {
+                    "entry threshold met"
+                } else {
+                    "review only"
+                };
+                ("suggest", format!("{detail}; {reason}"))
+            }
+            Err(error) if attempt.as_ref().is_some_and(|a| a.committed.get()) => {
+                evicted += 1;
+                ("evicted-cleanup-error", error.to_string())
+            }
+            Err(error)
+                if attempt
+                    .as_ref()
+                    .is_some_and(|a| a.fatal.get() && a.before.get().is_some()) =>
+            {
+                ("interrupted", error.to_string())
+            }
+            Err(error) => ("suggest", error.to_string()),
+        };
+        if let Some(attempt) = &attempt {
+            attempt.record(format_args!(
+                "result decision={action} tier={:?} path={:?} estimated_bytes={} reason={detail:?}{measurement}",
+                item.tier, item.path, item.blocks,
+            ))?;
+        }
+        if let Some(bytes) = verified_bytes {
+            print(format_args!(
+                "verified bytes={bytes} elapsed_us={} path={:?} proof={detail}",
+                start.elapsed().as_micros(),
+                item.path
+            ))?;
+        }
+        report(action, &detail, model, &measurement)?;
+        if attempt.as_ref().is_some_and(|a| a.fatal.get()) {
+            return Err(io::Error::other(format!("automatic run stopped: {detail}")));
         }
     }
-    let available = root.free()?;
+    let available = root.space()?;
+    let deficit = if entered {
+        available.deficit(policy, false)
+    } else {
+        0
+    };
     print(format_args!(
-        "summary candidates={} skipped={} evicted={evicted} available_bytes={available} elapsed_us={}",
+        "summary candidates={} skipped={} evicted={evicted} available_bytes={} remaining_deficit_bytes={deficit} modeled_allocated_bytes={planned} modeled_deficit_bytes={} elapsed_us={}",
         scan.candidates,
         scan.skipped,
+        available.bytes(),
+        if args.dry_run && entered {
+            budget_bytes.saturating_sub(planned)
+        } else {
+            0
+        },
         start.elapsed().as_micros()
     ))
 }

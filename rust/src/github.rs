@@ -630,7 +630,7 @@ pub fn inspect(
     now: i64,
     budget: &mut PublicBudget,
     quiescent: bool,
-    evict_at: Option<u64>,
+    evict_at: Option<&crate::executor::Attempt<'_>>,
 ) -> io::Result<String> {
     let path = &item.path;
     let link = Linked::open(root, path)?;
@@ -677,7 +677,11 @@ pub fn inspect(
             && same_census(&entries, &inspect_tree(root, path)?),
         "checkout, Git registration or metadata changed during verification",
     )?;
-    if let Some(target) = evict_at {
+    let recipe = format!(
+        "independent anonymous GitHub restore {} {} at {}; shared branch, objects and refs retained",
+        link.url, link.branch, link.commit
+    );
+    if let Some(attempt) = evict_at {
         require(
             !observable_activity(path)? && !observable_activity(&link.gitdir)?,
             "process is using the worktree or its metadata directory",
@@ -702,8 +706,7 @@ pub fn inspect(
             leases.push(lease);
         }
         require(
-            root.free()? < target
-                && !pinned(path)
+            !pinned(path)
                 && !pinned(&link.gitdir)
                 && same_census(&entries, &inspect_tree(root, path)?)
                 && same_census(&state, &link.metadata(root)?)
@@ -720,22 +723,70 @@ pub fn inspect(
                 && leases.iter().all(Lease::intact),
             "shared Git state changed before removal",
         )?;
-        output(
-            git_at(&link.common, &["worktree", "remove", "--"]).arg(path),
-            "normal Git worktree removal failed; inspect checkout and registration",
-        )?;
-        require(
-            absent(root, path)
-                && absent(root, &link.gitdir)
-                && crate::providers::git_commit(root, &link.common, &link.branch).as_deref()
-                    == Some(&link.commit),
-            "Git removal postcondition failed; inspect checkout and registration",
-        )?;
+        let parent = root.parent(path)?;
+        let registration = root.entry(&link.gitdir)?;
+        let registration_parent = root.parent(&link.gitdir)?;
+        let common = root.entry(&link.common)?;
+        let quarantine = files::Quarantine::create(
+            &parent,
+            files::name(path),
+            Some((&link.gitdir, &registration)),
+            &recipe,
+        )
+        .inspect_err(|error| {
+            if error.raw_os_error() == Some(libc::ENOSPC) {
+                attempt.fatal.set(true);
+            }
+        })?;
+        let ready = (|| {
+            attempt.begin(root, &recipe)?;
+            require(
+                github_live_tip(&link.url, &link.branch, &link.commit)
+                    && root.still_at(path, &parent)?
+                    && root.still_at(&link.gitdir, &registration_parent)?
+                    && quarantine.still_at()?
+                    && !pinned(path)
+                    && !pinned(&link.gitdir)
+                    && same_census(&entries, &inspect_tree(root, path)?)
+                    && same_census(&state, &link.metadata(root)?)
+                    && leases.iter().all(Lease::intact),
+                "Git path, pin, state, activity or live tip changed before removal",
+            )?;
+            quarantine.authorize()?;
+            require(
+                leases.iter().all(Lease::intact),
+                "Git lease broke before removal",
+            )?;
+            attempt.remeasure(root)
+        })();
+        if let Err(error) = ready {
+            quarantine.close()?;
+            return Err(error);
+        }
+        let mut command = git_at(&link.common, &["worktree", "remove", "--"]);
+        command.arg(path);
+        attempt.hold_in(&mut command);
+        (|| {
+            output(
+                &mut command,
+                "normal Git worktree removal failed; inspect checkout and registration",
+            )?;
+            require(
+                absent(root, path)
+                    && absent(root, &link.gitdir)
+                    && crate::providers::git_commit(root, &link.common, &link.branch).as_deref()
+                        == Some(&link.commit),
+                "Git removal postcondition failed; inspect checkout and registration",
+            )?;
+            attempt.committed.set(true);
+            files::sync_directory(&parent)?;
+            files::sync_directory(&registration_parent)?;
+            files::sync_directory(&common)?;
+            quarantine.close()
+        })()
+        .inspect_err(|_| attempt.fatal.set(true))?;
     }
-    Ok(format!(
-        "independent anonymous GitHub restore {} {} at {}; shared branch, objects and refs retained",
-        link.url, link.branch, link.commit
-    ))
+    Ok(recipe)
 }
 
 #[cfg(test)]

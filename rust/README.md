@@ -5,11 +5,26 @@ builds on a separate volume. The executable is `rust/target/release/fsgc`
 when the variable is unset. Run `fsgc ROOT` for suggestions,
 `fsgc ROOT --auto --dry-run` for an explained pressure plan, or
 `fsgc ROOT --auto` for permanent eviction of eligible files under pressure.
-`--min-free-bytes` sets the available-space target, with a default of 5 GiB.
-Available space is measured on the filesystem of ROOT before each decision
-and after each eviction. A dry run uses current available bytes for every item,
-so its list can exceed the space shortfall. `--remote-probes 0` disables the
-network. Normal mode always uses local evidence.
+Automatic eviction enters only when the filesystem containing ROOT has
+strictly less than 10% available to an unprivileged user, using Linux
+`f_bavail / f_blocks`. It exits before inventory at or above 10%. After
+entry it stops at 12% or above, with measurements before each commit and
+after each provider returns and releases its file descriptors. Integer block
+arithmetic determines both boundaries. An explicit `--min-free-bytes N`
+retains the single byte boundary used by earlier builds. It enters below N
+and stops at or above N. Zero disables entry and a large explicit value is
+useful for disposable test fixtures.
+
+Normal mode inventories and suggests at any pressure. Dry-run inventories
+and explains the observed entry condition, then models an allocation budget
+only for proven candidates in ranked order. `model_bytes` credits the
+additional allocated estimate for that plan, separately from
+`incremental_bytes`, which accounts for overlap across all reviewed
+candidates. The model may select a last item larger than the remaining
+budget. It is an estimate based on the opening sample. Extent sharing,
+delayed reclamation and concurrent activity affect observed free space.
+`--remote-probes 0` disables the network.
+
 
 ## Order and evidence
 
@@ -48,16 +63,73 @@ promise future service availability. Local builds that depend on unavailable
 inputs, unrecognized formats, oversize files, xattrs, executable files, and
 archives that differ from their public copies all stay suggest-only.
 
-The destructive path handles single regular files on the scan mount. It opens
-directories beneath the root without following symlinks, verifies an exclusive
-cache-file lease and a shared source-file lease for bytecode, checks metadata
-and pins again, and moves the entry into a private directory on the same
-filesystem before confirming its identity and unlinking it. A race or lease
-break aborts the operation. Restores use a no-replace rename. If interrupted
-during the move or if a writer claims the original name before restore, inspect
-the adjacent `.fsgc-quarantine-*/item` before moving it back. The tool does
-not reclaim staged entries automatically. Dry runs use read-only descriptors
-without leases and report that the real run checks them again.
+## Serialization, audit and interruption
+
+Run the CLI as the user whose data it manages. A real pressure run takes an
+exclusive lock for that effective UID and Linux device number. Distinct
+roots and bind aliases of one filesystem share the lock. The lock and
+append-only audit use the same file at
+`/tmp/fsgc-UID/volume-DEVICE.log`. The CLI requires a root-owned sticky
+`/tmp`, a private UID-owned directory and a regular single-link private
+audit file, opened without following symlinks. Keep this directory in place
+while runs are active. Serialization applies to cooperating processes sharing
+the same `/tmp` and device numbers. Separate UIDs, private temporary
+namespaces, remote clients and arbitrary writes by the same UID require
+separate coordination. A bind crossing inside the selected root remains
+excluded even when Linux reports the same device number.
+
+The audit is synced before eviction authorization. Its intent includes the
+recovery recipe, and results include the decision, reason, allocated
+estimate, and available bytes before and after the attempt with a signed
+delta. The delta is a filesystem observation, which can include unrelated
+writes or frees. The final summary reports any remaining deficit. Errors
+writing the precommit audit or journal prevent eviction. An audit failure
+after a successful commit stops further eviction. Earlier synced intent
+records survive an interrupted output stream, subject to the lifetime of
+`/tmp` and the underlying filesystem. Dry-run never creates these records.
+
+Regular-file providers stage a candidate in a private adjacent
+`.fsgc-quarantine-*` directory. They sync the intent and parent before
+the no-replace rename, then sync the staging move and authorize the unlink
+only with current provider evidence, location, pressure, pin and lease checks.
+The containing directory must belong to the effective user and forbid group
+and other writes. The filesystem must expose inode birth time for durable identity and support
+directory sync and no-replace rename. On an in-scope pressure run that finds
+quarantines, the executor handles restart recovery and ends that run before
+trying new evictions. It restores an intact staged inode only to a vacant
+original name, using no-replace rename. An authorized record with both names
+absent is recorded as such. A present original and absent staged name can
+be recognized as an unstarted or rolled-back transaction. Legacy directories
+without a record, substitutions, collisions and malformed records are
+preserved for inspection. Select a root containing the original parent for
+recovery. If the filesystem is now healthy, an explicit byte override can
+enter the recovery path. Review the report before running eviction again.
+
+Git uses normal `git worktree remove` with the recorded worktree and
+registration identities and a durable authorization. The Git child inherits
+the lock, so another run in the same scope waits even if the CLI dies first.
+The restart recognizes verified journal identities before authorization and
+absence of both entries after authorization. Git can remove some files
+before failing or being interrupted. Any remaining checkout or registration
+after an authorized interruption is preserved for manual inspection with
+the recipe in the intent. The executor does not resume a partial Git removal,
+prune metadata, overwrite a substituted checkout or change shared refs.
+The operator's quiescence assertion covers the checkout, its ancestors and
+shared Git state throughout the operation. File leases do not make directory
+rename and unlink conditional on inode identity. Same-UID or privileged
+processes deliberately modifying directories between checks are outside the
+coordination contract. Filesystem crash durability relies on the filesystem's
+sync semantics. A crash during cleanup can leave an empty directory for
+inspection.
+
+Run the installed release replay on a disposable 1,000-block tmpfs with
+`CARGO_TARGET_DIR=/mnt/data/fsgc-target make rust-executor-test`. It requires
+Linux, passwordless sudo for a private mount namespace, and strace. The
+executor itself runs under the invoking non-root UID in that test. Set
+`FSGC_GIT_CRASH_TEST=1` when running `make rust-github-test` to also kill
+the installed CLI at the Git intent and completed removal boundaries and
+test the refusal to resume a modeled partial Git removal.
+
 
 ## Public artifact recovery
 

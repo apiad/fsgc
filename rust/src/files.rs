@@ -4,7 +4,7 @@ use std::fs::{self, File, Metadata, Permissions};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[repr(C)]
@@ -101,6 +101,7 @@ impl Root {
         let reopened = Self::open(self.path.clone())?;
         Ok(
             same_inode(&reopened.file.metadata()?, &self.file.metadata()?)
+                && mount_id(&reopened.file)? == mount_id(&self.file)?
                 && same_inode(&reopened.parent(path)?.metadata()?, &parent.metadata()?),
         )
     }
@@ -113,9 +114,62 @@ impl Root {
         Ok(stat)
     }
 
-    pub fn free(&self) -> io::Result<u64> {
+    pub fn space(&self) -> io::Result<crate::executor::Space> {
         let stat = self.stat()?;
-        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+        if stat.f_blocks == 0 || stat.f_frsize == 0 || stat.f_bavail > stat.f_blocks {
+            return Err(io::Error::other("invalid filesystem capacity"));
+        }
+        Ok(crate::executor::Space {
+            available: stat.f_bavail,
+            total: stat.f_blocks,
+            unit: stat.f_frsize,
+        })
+    }
+
+    pub fn lock_volume(&self) -> io::Result<File> {
+        let tmp = Root::open(PathBuf::from("/tmp"))?.file;
+        let meta = tmp.metadata()?;
+        if meta.uid() != 0 || meta.mode() & libc::S_ISVTX == 0 {
+            return Err(io::Error::other("/tmp must be root-owned and sticky"));
+        }
+        let uid = unsafe { libc::geteuid() };
+        let name = format!("fsgc-{uid}");
+        let directory = fd_path(&tmp).join(&name);
+        match fs::DirBuilder::new().mode(0o700).create(&directory) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e),
+        }
+        let dir = open_at(
+            tmp.as_raw_fd(),
+            Path::new(&name),
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            NO_SYMLINKS | BENEATH | NO_XDEV,
+        )?;
+        let meta = dir.metadata()?;
+        if meta.uid() != uid || meta.mode() & 0o7777 != 0o700 {
+            return Err(io::Error::other("unsafe fsgc state directory"));
+        }
+        let name = format!("volume-{}.log", self.file.metadata()?.dev());
+        let file = open_at(
+            dir.as_raw_fd(),
+            Path::new(&name),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NONBLOCK,
+            NO_SYMLINKS | BENEATH | NO_XDEV,
+        )?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.uid() != uid
+            || meta.mode() & 0o7777 != 0o600
+            || meta.nlink() != 1
+        {
+            return Err(io::Error::other("unsafe volume audit file"));
+        }
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        dir.sync_all()?;
+        Ok(file)
     }
 
     pub fn records_access(&self) -> io::Result<bool> {
@@ -409,76 +463,379 @@ fn rename(from: &File, old: &Path, to: &File, new: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub const QUARANTINE: &str = ".fsgc-quarantine-";
+const STAGED: &str = "item";
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct Identity {
+    device: u64,
+    inode: u64,
+    birth: (i64, u32),
+    uid: u32,
+}
+
+impl Identity {
+    fn read(file: &File) -> io::Result<Self> {
+        let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::statx(
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                libc::STATX_BTIME,
+                &mut stat,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if stat.stx_mask & libc::STATX_BTIME == 0 {
+            return Err(io::Error::other(
+                "filesystem does not expose durable birth identity",
+            ));
+        }
+        let meta = file.metadata()?;
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            uid: meta.uid(),
+            birth: (stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec),
+        })
+    }
+
+    fn matches(&self, file: &File) -> bool {
+        Self::read(file).is_ok_and(|got| &got == self)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Intent {
+    parent: Identity,
+    directory: Identity,
+    item: Identity,
+    name: Vec<u8>,
+    git_registration: Option<(Vec<u8>, Identity)>,
+    file_snapshot: Option<(u64, u64, u32, i64, i64)>,
+    recipe: String,
+}
+
+pub fn sync_directory(dir: &File) -> io::Result<()> {
+    open_at(
+        dir.as_raw_fd(),
+        Path::new("."),
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        NO_XDEV | NO_SYMLINKS | BENEATH,
+    )?
+    .sync_all()
+}
+
+pub struct Quarantine<'a> {
+    parent: &'a File,
+    dir: File,
+    name: OsString,
+}
+
+impl<'a> Quarantine<'a> {
+    pub fn create(
+        parent: &'a File,
+        filename: &Path,
+        registration: Option<(&Path, &File)>,
+        recipe: &str,
+    ) -> io::Result<Self> {
+        use std::io::Write;
+        let parent_meta = parent.metadata()?;
+        if parent_meta.uid() != unsafe { libc::geteuid() } || parent_meta.mode() & 0o022 != 0 {
+            return Err(io::Error::other(
+                "eviction parent must be owned by the invoking user and protected from other writers",
+            ));
+        }
+        let entry = open_entry(parent, filename)?;
+        let item = Identity::read(&entry)?;
+        let file_snapshot = if registration.is_none() {
+            Some(recovery_snapshot(&entry.metadata()?))
+        } else {
+            None
+        };
+        let parent_id = Identity::read(parent)?;
+        if item.uid != unsafe { libc::geteuid() } {
+            return Err(io::Error::other("eviction item is owned by another user"));
+        }
+        let temp = tempfile::Builder::new()
+            .prefix(QUARANTINE)
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(fd_path(parent))?
+            .keep();
+        let name = name(&temp).as_os_str().to_owned();
+        let dir = open_entry(parent, Path::new(&name))?;
+        let directory = Identity::read(&dir)?;
+        let metadata = dir.metadata()?;
+        if !metadata.is_dir() || metadata.uid() != item.uid || metadata.mode() & 0o7777 != 0o700 {
+            return Err(io::Error::other(
+                "quarantine directory changed during creation",
+            ));
+        }
+        let intent = Intent {
+            parent: parent_id,
+            directory,
+            item,
+            name: filename.as_os_str().as_bytes().to_vec(),
+            git_registration: registration
+                .map(|(p, file)| {
+                    Ok::<_, io::Error>((p.as_os_str().as_bytes().to_vec(), Identity::read(file)?))
+                })
+                .transpose()?,
+            file_snapshot,
+            recipe: recipe.into(),
+        };
+        let mut journal = open_at(
+            dir.as_raw_fd(),
+            Path::new("intent"),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            NO_XDEV | NO_SYMLINKS | BENEATH,
+        )?;
+        journal.write_all(
+            serde_yaml::to_string(&intent)
+                .map_err(io::Error::other)?
+                .as_bytes(),
+        )?;
+        journal.sync_all()?;
+        sync_directory(&dir)?;
+        sync_directory(parent)?;
+        Ok(Self { parent, dir, name })
+    }
+
+    pub fn authorize(&self) -> io::Result<()> {
+        rename(
+            &self.dir,
+            Path::new("intent"),
+            &self.dir,
+            Path::new("authorized"),
+        )?;
+        sync_directory(&self.dir)
+    }
+
+    pub fn still_at(&self) -> io::Result<bool> {
+        Ok(same_inode(
+            &open_entry(self.parent, Path::new(&self.name))?.metadata()?,
+            &self.dir.metadata()?,
+        ))
+    }
+
+    pub fn close(self) -> io::Result<()> {
+        if !self.still_at()? {
+            return Err(io::Error::other("quarantine path was substituted"));
+        }
+        let path = Path::new(&self.name);
+        let (record, _) = quarantine_record(&self.dir)?;
+        fs::remove_file(fd_path(&self.dir).join(record))?;
+        fs::remove_dir(fd_path(self.parent).join(path))?;
+        sync_directory(self.parent)
+    }
+
+    fn restore(&self, filename: &Path) -> io::Result<()> {
+        if !self.still_at()? {
+            return Err(io::Error::other("quarantine path was substituted"));
+        }
+        rename(&self.dir, Path::new(STAGED), self.parent, filename)?;
+        sync_directory(self.parent)?;
+        sync_directory(&self.dir)
+    }
+}
+
+fn recovery_snapshot(meta: &Metadata) -> (u64, u64, u32, i64, i64) {
+    (
+        meta.len(),
+        meta.nlink(),
+        meta.mode(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    )
+}
+
+fn missing(entry: &io::Result<File>) -> bool {
+    entry
+        .as_ref()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+fn quarantine_record(dir: &File) -> io::Result<(&'static str, File)> {
+    let intent = open_regular(dir, Path::new("intent"), false);
+    let authorized = open_regular(dir, Path::new("authorized"), false);
+    match (intent, authorized) {
+        (Ok(file), other) if missing(&other) => Ok(("intent", file)),
+        (other, Ok(file)) if missing(&other) => Ok(("authorized", file)),
+        _ => Err(io::Error::other(
+            "missing or ambiguous durable quarantine record",
+        )),
+    }
+}
+
+pub fn recover(root: &Root, path: &Path) -> io::Result<&'static str> {
+    let parent = root.parent(path)?;
+    let dir = open_entry(&parent, name(path))?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o700 {
+        return Err(io::Error::other("untrusted quarantine directory"));
+    }
+    let (record, journal) = quarantine_record(&dir)?;
+    let authorized = record == "authorized";
+    let journal_meta = journal.metadata()?;
+    if journal_meta.uid() != meta.uid()
+        || journal_meta.nlink() != 1
+        || journal_meta.mode() & 0o7777 != 0o600
+    {
+        return Err(io::Error::other("untrusted quarantine intent"));
+    }
+    let intent: Intent =
+        serde_yaml::from_slice(&bytes(&journal, 32 * 1024)?).map_err(io::Error::other)?;
+    let name = OsString::from_vec(intent.name);
+    let filename = Path::new(&name);
+    if !matches!(
+        filename.components().next(),
+        Some(std::path::Component::Normal(_))
+    ) || filename.components().count() != 1
+        || filename.as_os_str().as_bytes().contains(&b'/')
+        || !intent.parent.matches(&parent)
+        || !intent.directory.matches(&dir)
+        || !root.still_at(path, &parent)?
+    {
+        return Err(io::Error::other(
+            "quarantine parent or directory identity changed",
+        ));
+    }
+    let original = open_entry(&parent, filename);
+    let staged = open_entry(&dir, Path::new(STAGED));
+    let matches_item = |file: &File| {
+        intent.item.matches(file)
+            && intent.file_snapshot.is_none_or(|snapshot| {
+                file.metadata()
+                    .is_ok_and(|meta| recovery_snapshot(&meta) == snapshot)
+            })
+    };
+    let status;
+    let quarantine = Quarantine {
+        parent: &parent,
+        dir,
+        name: self::name(path).as_os_str().to_owned(),
+    };
+    if let Some((registration, registration_id)) = intent.git_registration {
+        let registration = PathBuf::from(OsString::from_vec(registration));
+        let registration = root.entry(&registration);
+        if !authorized
+            && original.as_ref().is_ok_and(matches_item)
+            && registration
+                .as_ref()
+                .is_ok_and(|entry| registration_id.matches(entry))
+            && missing(&staged)
+        {
+            status = "Git removal had no durable authorization";
+        } else if authorized && missing(&original) && missing(&registration) && missing(&staged) {
+            status = "Git checkout and registration absent";
+        } else {
+            return Err(io::Error::other(
+                "interrupted Git removal; inspect checkout and registration with the recorded recipe",
+            ));
+        }
+    } else if staged.as_ref().is_ok_and(matches_item) && missing(&original) {
+        quarantine.restore(filename)?;
+        status = "restored staged file";
+    } else if missing(&staged) && original.as_ref().is_ok_and(matches_item) {
+        status = "original file present";
+    } else if authorized && missing(&staged) && missing(&original) {
+        status = "both names absent; no file changed during restart";
+    } else {
+        return Err(io::Error::other(
+            "quarantine identity or destination ambiguous; preserved",
+        ));
+    }
+    quarantine.close()?;
+    Ok(status)
+}
+
 pub fn evict(
     root: &Root,
     item: &Item,
     parent: &File,
     before: &Metadata,
-    min_free: u64,
+    attempt: &crate::executor::Attempt<'_>,
+    recipe: &str,
     intact: impl Fn() -> bool,
 ) -> io::Result<()> {
     let filename = name(&item.path);
     let unchanged = || {
-        Ok::<bool, io::Error>(
-            intact()
-                && !pinned(&item.path)
-                && root.free()? < min_free
-                && root.still_at(&item.path, parent)?,
-        )
+        Ok::<bool, io::Error>(intact() && !pinned(&item.path) && root.still_at(&item.path, parent)?)
     };
-    if !unchanged()?
-        || !same_snapshot(
-            before,
-            &fs::symlink_metadata(fd_path(parent).join(filename))?,
-            true,
-        )
-    {
-        return Err(io::Error::other(
-            "item, activity, pin, location or pressure changed",
-        ));
+    let original = fd_path(parent).join(filename);
+    if !unchanged()? || !same_snapshot(before, &fs::symlink_metadata(&original)?, true) {
+        return Err(io::Error::other("item, activity, pin or location changed"));
     }
-
-    let dir = tempfile::Builder::new()
-        .prefix(".fsgc-quarantine-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir_in(fd_path(parent))?;
-    let quarantine = open_at(
-        parent.as_raw_fd(),
-        name(dir.path()),
-        libc::O_PATH | libc::O_DIRECTORY,
-        NO_XDEV | NO_SYMLINKS | BENEATH,
-    )?;
-    // From here cleanup must never recursively remove a substituted entry.
-    let quarantine_name = name(&dir.keep()).to_owned();
-    let staged = Path::new("item");
-    let staged_proc = fd_path(&quarantine).join(staged);
-    let cleanup = || {
-        let _ = fs::remove_dir(fd_path(parent).join(&quarantine_name));
-    };
-    if let Err(e) = rename(parent, filename, &quarantine, staged) {
-        cleanup();
-        return Err(e);
-    }
-    let result = (|| {
-        if unchanged()?
-            && same_snapshot(before, &fs::symlink_metadata(&staged_proc)?, false)
-            && intact()
-        {
-            fs::remove_file(&staged_proc)
-        } else {
-            Err(io::Error::other("item changed after staging"))
+    let quarantine = Quarantine::create(parent, filename, None, recipe).inspect_err(|error| {
+        if error.raw_os_error() == Some(libc::ENOSPC) {
+            attempt.fatal.set(true);
         }
+    })?;
+    let staged = fd_path(&quarantine.dir).join(STAGED);
+    let result = (|| {
+        if !unchanged()? || !same_snapshot(before, &fs::symlink_metadata(&original)?, true) {
+            return Err(io::Error::other("item changed before staging"));
+        }
+        rename(parent, filename, &quarantine.dir, Path::new(STAGED))
     })();
     if let Err(error) = result {
-        if let Err(restore) = rename(&quarantine, staged, parent, filename) {
-            return Err(io::Error::other(format!(
-                "{error}; restore failed ({restore}); retained staged entry in {:?} beside item",
-                quarantine_name.join(staged)
-            )));
-        }
-        cleanup();
+        quarantine.close()?;
         return Err(error);
     }
-    cleanup();
-    Ok(())
+    let result = (|| {
+        sync_directory(parent)?;
+        sync_directory(&quarantine.dir)?;
+        let ready = || {
+            Ok::<_, io::Error>(
+                unchanged()?
+                    && quarantine.still_at()?
+                    && same_snapshot(
+                        before,
+                        &open_entry(&quarantine.dir, Path::new(STAGED))?.metadata()?,
+                        false,
+                    )
+                    && intact(),
+            )
+        };
+        if !ready()? {
+            return Err(io::Error::other("item changed after staging"));
+        }
+        attempt.begin(root, recipe)?;
+        quarantine.authorize()?;
+        if !ready()? {
+            return Err(io::Error::other("item changed after staging"));
+        }
+        attempt.remeasure(root)?;
+        fs::remove_file(&staged)?;
+        attempt.committed.set(true);
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if !open_entry(&quarantine.dir, Path::new(STAGED))
+            .and_then(|file| file.metadata())
+            .is_ok_and(|meta| same_snapshot(before, &meta, false))
+        {
+            attempt.fatal.set(true);
+            return Err(io::Error::other(format!(
+                "{error}; staged identity changed; quarantine retained"
+            )));
+        }
+        if !root.still_at(&item.path, parent).unwrap_or(false) {
+            attempt.fatal.set(true);
+            return Err(io::Error::other(format!(
+                "{error}; parent identity changed; quarantine retained"
+            )));
+        }
+        quarantine
+            .restore(filename)
+            .and_then(|()| quarantine.close())
+            .inspect_err(|_| attempt.fatal.set(true))?;
+        return Err(error);
+    }
+    sync_directory(&quarantine.dir)
+        .and_then(|()| quarantine.close())
+        .inspect_err(|_| attempt.fatal.set(true))
 }

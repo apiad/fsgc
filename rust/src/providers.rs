@@ -147,7 +147,7 @@ fn public_proof(
     parent: &std::fs::File,
     meta: &Metadata,
     budget: &mut PublicBudget,
-    evict_at: Option<u64>,
+    evict_at: Option<&crate::executor::Attempt<'_>>,
 ) -> io::Result<String> {
     if meta.uid() != unsafe { libc::geteuid() } {
         return Err(io::Error::other(
@@ -226,17 +226,16 @@ fn public_proof(
     if !files::same_snapshot(meta, &file.metadata()?, true) {
         return Err(io::Error::other("cache file changed during proof"));
     }
-    if let Some(min_free) = evict_at {
-        files::evict(root, item, parent, meta, min_free, || {
+    let detail = format!("anonymous HTTPS {url} matched byte-for-byte; sha256={digest}");
+    if let Some(attempt) = evict_at {
+        files::evict(root, item, parent, meta, attempt, &detail, || {
             proved_at.elapsed() <= Duration::from_secs(30)
                 && lease.as_ref().is_some_and(Lease::intact)
                 && files::ordinary(meta, file)
                 && cache_intact()
         })?;
     }
-    Ok(format!(
-        "anonymous HTTPS {url} matched byte-for-byte; sha256={digest}"
-    ))
+    Ok(detail)
 }
 
 pub struct Proof {
@@ -249,7 +248,7 @@ pub fn inspect(
     item: &Item,
     now: i64,
     budget: &mut PublicBudget,
-    evict_at: Option<u64>,
+    evict_at: Option<&crate::executor::Attempt<'_>>,
 ) -> io::Result<Proof> {
     item.eligibility(now).map_err(io::Error::other)?;
     if !root.records_access()? {
@@ -324,11 +323,6 @@ pub fn inspect(
             if !source_intact() {
                 return Err(io::Error::other("source changed during verification"));
             }
-            if let Some(min_free) = evict_at {
-                files::evict(root, item, &parent, &meta, min_free, || {
-                    stable() && source_intact()
-                })?;
-            }
             let invalidation = match cached[4] {
                 0 => "TIMESTAMP",
                 1 => "UNCHECKED_HASH",
@@ -352,9 +346,15 @@ pub fn inspect(
             } else {
                 0
             };
-            format!(
+            let detail = format!(
                 "isolated CPython recompiled {path:?} byte-for-byte; invalidation={invalidation} optimize={optimize} sha256={digest}"
-            )
+            );
+            if let Some(attempt) = evict_at {
+                files::evict(root, item, &parent, &meta, attempt, &detail, || {
+                    stable() && source_intact()
+                })?;
+            }
+            detail
         }
         _ => unreachable!("public and review candidates handled before bytecode proof"),
     };
