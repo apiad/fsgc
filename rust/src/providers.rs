@@ -271,7 +271,7 @@ pub fn inspect(
         || !files::ordinary(&meta, &file)
     {
         return Err(io::Error::other(
-            "unsupported ownership, links, allocation, or inode metadata",
+            "unsupported ownership, links, allocation, extended attributes, permissions, or inode metadata",
         ));
     }
     if meta.ino() != item.inode
