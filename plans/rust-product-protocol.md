@@ -21,3 +21,10 @@ destructive operation while holding file leases. Preserve the Python package.
   and defer recovery proofs until after discovery.
 - [x] Add installed-CLI acceptance fixtures for streaming order, hints, tier and
   age ranking, overlapping blocks, protections and same-device binds.
+
+## Local provider stage
+
+- [x] Require exact compiler output, effective-user ownership and a scoped
+  source identity check during eviction.
+- [x] Document the offline replay settings and add installed-binary fixtures
+  for supported bytecode, protected inputs, missing tools and source races.

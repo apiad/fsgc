@@ -17,6 +17,8 @@ import struct
 import sys
 
 filename, cache_filename, mtime = sys.argv[1:]
+if sys.implementation.name != "cpython":
+    sys.exit(1)
 cache_stem = importlib.util.cache_from_source(filename, optimization="")
 options = {cache_stem: 0}
 for optimization in (1, 2):
@@ -36,7 +38,7 @@ elif flags in (1, 3):
 else:
     sys.exit(1)
 code = compile(source, filename, "exec", dont_inherit=True, optimize=optimize)
-sys.exit(0 if header + marshal.dumps(code) == cached else 1)
+sys.stdout.buffer.write(header + marshal.dumps(code))
 "#;
 
 fn bytecode(
@@ -46,6 +48,9 @@ fn bytecode(
     meta: &Metadata,
     filename: &Path,
 ) -> io::Result<()> {
+    if cached.len() < 16 || !matches!(&cached[4..8], [0 | 1 | 3, 0, 0, 0]) {
+        return Err(io::Error::other("unsupported bytecode header"));
+    }
     let mut child = Command::new("/usr/bin/timeout")
         .env_clear()
         .current_dir("/")
@@ -64,7 +69,7 @@ fn bytecode(
         .arg(path)
         .arg(meta.mtime().to_string())
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
     let write = (|| {
@@ -73,8 +78,8 @@ fn bytecode(
         stdin.write_all(cached)?;
         stdin.write_all(source)
     })();
-    let status = child.wait()?;
-    if write.is_ok() && status.success() {
+    let output = child.wait_with_output()?;
+    if write.is_ok() && output.status.success() && output.stdout == cached {
         Ok(())
     } else {
         Err(io::Error::other(
@@ -183,14 +188,21 @@ pub fn inspect(
     let digest = format!("{:x}", Sha256::digest(&cached));
     let detail = match &item.kind {
         Kind::Bytecode => {
+            let uid = unsafe { libc::geteuid() };
+            if meta.uid() != uid {
+                return Err(io::Error::other("bytecode is owned by another user"));
+            }
             let path = source_name(&item.path)
                 .ok_or_else(|| io::Error::other("unknown CPython cache tag"))?;
             let dir = root.parent(&path)?;
             let source = files::open_regular(&dir, files::name(&path), false)?;
+            let source_meta = source.metadata()?;
+            if source_meta.uid() != uid {
+                return Err(io::Error::other("source is owned by another user"));
+            }
             let source_lease = evict_at
                 .map(|_| Lease::acquire(&source, false))
                 .transpose()?;
-            let source_meta = source.metadata()?;
             bytecode(
                 &item.path,
                 &cached,
@@ -200,7 +212,10 @@ pub fn inspect(
             )?;
             let source_intact = || {
                 source_lease.as_ref().is_none_or(Lease::intact)
-                    && std::fs::symlink_metadata(&path)
+                    && root.still_at(&path, &dir).unwrap_or(false)
+                    && root
+                        .entry(&path)
+                        .and_then(|entry| entry.metadata())
                         .is_ok_and(|new| files::same_snapshot(&source_meta, &new, true))
             };
             if !source_intact() {
@@ -211,9 +226,31 @@ pub fn inspect(
                     stable() && source_intact()
                 })?;
             }
+            let invalidation = match cached[4] {
+                0 => "TIMESTAMP",
+                1 => "UNCHECKED_HASH",
+                3 => "CHECKED_HASH",
+                _ => unreachable!("recompiled header was verified"),
+            };
+            let optimize = if item
+                .path
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(b".opt-1.pyc")
+            {
+                1
+            } else if item
+                .path
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(b".opt-2.pyc")
+            {
+                2
+            } else {
+                0
+            };
             format!(
-                "isolated CPython recompiled {:?} byte-for-byte; sha256={digest}",
-                path
+                "isolated CPython recompiled {path:?} byte-for-byte; invalidation={invalidation} optimize={optimize} sha256={digest}"
             )
         }
         Kind::Crate { name, version } => {

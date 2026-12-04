@@ -37,7 +37,7 @@ concurrent changes can affect estimates.
 
 | Priority | Candidate | Automatic recovery rule |
 | --- | --- | --- |
-| 1 | CPython bytecode | The system `/usr/bin/python3` must reproduce the entire cache file from an adjacent regular source within the scan root. It compiles from captured bytes in isolated mode without importing the project, validates the cache tag and invalidation header, and compares the payload and header byte-for-byte. Both inputs are capped at 2 MiB. The cache must have at least two days of inactivity. Other local build signatures stay suggest-only. |
+| 1 | CPython bytecode | The system `/usr/bin/python3` must reproduce the entire cache file from an adjacent regular source within the scan root. Both files must belong to the effective user and be at most 2 MiB. The cache must have at least two days of inactivity. Other local build signatures stay suggest-only. |
 | 2 | Public dependencies and models | A regular archive in a standard crates.io Cargo registry cache must match the anonymous HTTPS response from the canonical static crates.io endpoint byte-for-byte. Requests use no credentials, redirects or user configuration. Limit 16 MiB and eight seconds per transfer, at most four requests per scan by default across providers. The archive must have at least 60 days of inactivity. The verifier retains extracted sources and other copies. Other dependency stores and all model caches stay suggest-only. |
 | 3 | GitHub code and linked worktrees | A bounded anonymous probe can compare the current branch tip at a canonical GitHub origin with local HEAD. The whole checkout stays suggest-only because equal HEADs leave working tree changes, ignored and untracked entries, local refs, Git objects, and worktree metadata unproven. Missing, stale, detached and inaccessible refs yield incomplete evidence. No checkout or worktree directory is moved. |
 | 4 | Large Downloads and old archives | A large-file or age signal can justify review. The family stays suggest-only because there is no verified copy or restoration rule for the exact contents. |
@@ -58,6 +58,50 @@ during the move or if a writer claims the original name before restore, inspect
 the adjacent `.fsgc-quarantine-*/item` before moving it back. The tool does
 not reclaim staged entries automatically. Dry runs use read-only descriptors
 without leases and report that the real run checks them again.
+
+## Reconstructing local bytecode offline
+
+The local provider supports adjacent `__pycache__/module.<system-tag>.pyc`
+and its `.opt-1` and `.opt-2` variants, with timestamp, unchecked hash or
+checked hash headers. fsgc gives the trusted system CPython captured source
+bytes and the absolute source filename, then compares its output with the
+entire cache file in Rust. It runs from `/` with an empty environment and
+`-I -S -B`. This compiles source without running it, loading project
+configuration, processing site hooks or selecting a project interpreter.
+A source read lease and a fresh mount-scoped path lookup check that the
+same source is still present during eviction.
+
+Save the source path, cache path, `invalidation`, `optimize` and `sha256`
+from the `evicted` line. Use the same system CPython, absolute source path,
+source bytes and, for timestamp caches, source modification time. Set the
+variables from the proof and run:
+
+```bash
+# Compile into a private file and verify its digest before publishing
+work=$(mktemp -d -- "$(dirname -- "$cache")/.fsgc-replay-XXXXXXXX") &&
+/usr/bin/env -i /usr/bin/python3 -I -S -B -c '
+import py_compile, sys
+source, output, mode, level = sys.argv[1:]
+py_compile.compile(source, cfile=output, doraise=True,
+                   invalidation_mode=py_compile.PycInvalidationMode[mode],
+                   optimize=int(level))
+' "$source" "$work/rebuilt.pyc" "$invalidation" "$optimize" &&
+printf '%s  %s\n' "$sha256" "$work/rebuilt.pyc" | sha256sum --check &&
+ln -T -- "$work/rebuilt.pyc" "$cache" &&
+unlink "$work/rebuilt.pyc" &&
+rmdir "$work"
+```
+
+The cache directory stays in place after eviction. The final link fails if
+the cache name is already occupied. A replay failure leaves the private
+directory for inspection. Recovery depends on retaining the inputs and a
+compatible CPython build. Proof establishes recoverability, so a manually
+placed file that exactly matches the generated cache is also eligible.
+Legacy adjacent `.pyc` files, redirected cache
+trees, other interpreter versions, and nonstandard compilation options
+(such as `-X no_debug_ranges`) are outside the recipe when their bytes
+differ. Python environments and compiled build directories remain review
+suggestions.
 
 ## Transition from Python
 
@@ -104,6 +148,30 @@ fixtures. To include a real crates.io round trip, run:
 
 ```bash
 cargo test --locked --manifest-path rust/Cargo.toml --test protocol -- --include-ignored
+```
+
+To verify local eviction and replay with the installed release binary, run
+from the repository root. The fixture uses CPython with the `venv` module
+and a C compiler and creates a private tree under `/mnt/data`.
+
+```bash
+export CARGO_TARGET_DIR=/mnt/data/fsgc-build TMPDIR=/mnt/data
+cargo install --locked --path rust --root /mnt/data/fsgc-local-release
+cli=/mnt/data/fsgc-local-release/bin/fsgc
+python3 rust/tests/installed_scan.py "$cli" --local-only
+```
+
+For kernel-enforced offline verification, replace the last command with the
+first command below. It runs the fixture as your usual user inside a fresh
+network namespace. The second fixture uses private mount namespaces to test
+an absent tool and a wrong tool that exits successfully. It also checks
+foreign ownership and uses `strace` to replace the source between quarantine
+staging and unlink. Both commands require suitable namespace privileges.
+
+```bash
+sudo -n unshare --net -- /usr/bin/setpriv --reuid "$(id -u)" --regid "$(id -g)" \
+  --init-groups /usr/bin/python3 rust/tests/installed_scan.py "$cli" --local-only
+sudo -n /usr/bin/python3 rust/tests/installed_scan.py "$cli" --local-tool-failures
 ```
 
 On a host with `strace`, Python 3 and mount namespace support, run these

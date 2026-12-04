@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux Rust CLI preview with streaming suggestions, per-item recovery proofs, and pressure-gated eviction of verified CPython bytecode and crates.io archives.
 - Rust scan previews for known roots and optional prior-run path hints, mount-scoped walks, and gross and incremental allocated-byte estimates.
 
+### Fixed
+
+- Rust CPython eviction checks ownership and revalidates the retained source in scope through staging. It requires the compiler to return the exact bytes and reports the settings for offline replay.
+
 ### Removed
 - **`fsgc cleanup-trails` subcommand.** Its job — scrubbing `.gctrail` files scattered by the pre-v0.4 trail format — has been done for everyone running an up-to-date fsgc, and the only remaining hook (`--drop-cache`) is trivially replaceable with `rm ~/.cache/fsgc/trails.db`. Carrying it forward kept a misleading legacy story in every help screen.
 

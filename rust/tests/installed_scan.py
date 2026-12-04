@@ -1,9 +1,10 @@
-"""Run scan-stage acceptance fixtures against an installed Linux fsgc."""
+"""Run acceptance fixtures against an installed Linux fsgc."""
 
 # Assertions are fixture checks. Commands use fixture paths and the supplied test binary.
 # ruff: noqa: S101, S603
 
 import argparse
+import hashlib
 import os
 import subprocess
 import tempfile
@@ -13,6 +14,275 @@ from pathlib import Path
 DAY = 86400
 OLD = int(time.time()) - 181 * DAY
 RECENT = int(time.time()) - 60
+PRESSURE = ("--auto", "--min-free-bytes", str(2**64 - 1), "--remote-probes", "0")
+PYTHON = ["/usr/bin/python3", "-I", "-S", "-B"]
+COMPILE = (
+    "import py_compile, sys; "
+    "source, output, mode, level = sys.argv[1:]; "
+    "py_compile.compile(source, cfile=output, doraise=True, "
+    "invalidation_mode=py_compile.PycInvalidationMode[mode], optimize=int(level))"
+)
+
+
+def build_pyc(source: Path, cache: Path, mode: str, level: int, *flags: str) -> None:
+    subprocess.run(
+        [*PYTHON, *flags, "-c", COMPILE, source, cache, mode, str(level)], env={}, check=True
+    )
+
+
+def local_provider(cli: Path, base: Path) -> None:
+    root = base / "project"
+    cache_dir = root / "__pycache__"
+    cache_dir.mkdir(parents=True)
+    sentinel = base / "executed"
+    trap = f"open({str(sentinel)!r}, 'a').write('executed')\nraise RuntimeError('executed')\n"
+    source = root / "notes.v1.py"
+    source.write_text(trap)
+    stamp(source, OLD, OLD)
+    tag = subprocess.check_output(
+        [*PYTHON, "-c", "import sys; print(sys.implementation.cache_tag)"], text=True
+    ).strip()
+    modes = ("TIMESTAMP", "UNCHECKED_HASH", "CHECKED_HASH")
+    eligible = {}
+    for level, mode in enumerate(modes):
+        suffix = f".opt-{level}" if level else ""
+        cache = cache_dir / f"notes.v1.{tag}{suffix}.pyc"
+        build_pyc(source, cache, mode, level)
+        eligible[cache] = (source, cache.read_bytes(), mode, level)
+        stamp(cache, OLD, OLD)
+
+    imported = root / "trusted_fixture.py"
+    imported.write_text("answer = 42\n")
+    stamp(imported, OLD, OLD)
+    subprocess.run(
+        [
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import trusted_fixture",
+            root,
+        ],
+        env={},
+        check=True,
+    )
+    import_cache = cache_dir / f"trusted_fixture.{tag}.pyc"
+    eligible[import_cache] = (imported, import_cache.read_bytes(), "TIMESTAMP", 0)
+    stamp(import_cache, OLD, OLD)
+
+    def candidate(name: str, *flags: str) -> tuple[Path, Path]:
+        directory = root / name
+        directory.mkdir()
+        module = directory / "sample.py"
+        module.write_text(trap)
+        stamp(module, OLD, OLD)
+        cache = directory / "__pycache__" / f"sample.{tag}.pyc"
+        build_pyc(module, cache, "TIMESTAMP", 0, *flags)
+        stamp(cache, OLD, OLD)
+        return module, cache
+
+    _, pinned = candidate("pinned")
+    pinned.parent.parent.joinpath(".fsgc-pin").touch()
+    _, recent = candidate("recent")
+    stamp(recent, RECENT, OLD)
+    missing, orphan = candidate("orphan")
+    missing.unlink()
+    _, modified = candidate("modified")
+    modified.write_bytes(modified.read_bytes() + b"personal data")
+    stamp(modified, OLD, OLD)
+    _, wrong_magic = candidate("wrong_magic")
+    wrong_magic.write_bytes(b"bad!" + wrong_magic.read_bytes()[4:])
+    stamp(wrong_magic, OLD, OLD)
+    _, alternate = candidate("alternate", "-X", "no_debug_ranges")
+    legacy = root / "notes.v1.pyc"
+    custom = cache_dir / f"hand-added.{tag}.pyc"
+    personal = cache_dir / "private.txt"
+    for path in (legacy, custom, personal):
+        payload(path)
+
+    subprocess.run([*PYTHON, "-m", "venv", "--without-pip", root / ".venv"], check=True)
+    venv = root / ".venv"
+    subprocess.run([venv / "bin/python", "-I", "-S", "-c", "pass"], check=True)
+    hooks = next(venv.glob("lib/python*/site-packages"))
+    for hook in (root / "sitecustomize.py", hooks / "sitecustomize.py", root / "marshal.py"):
+        hook.write_text(trap)
+    hooks.joinpath("trap.pth").write_text("import sitecustomize\n")
+    interpreter = venv / "bin/python"
+    interpreter.unlink()
+    interpreter.write_text(f"#!/bin/sh\necho executed >> '{sentinel}'\nexit 0\n")
+    interpreter.chmod(0o755)
+    build = root / "build"
+    build.mkdir()
+    unit = root / "unit.c"
+    unit.write_text("int answer(void) { return 42; }\n")
+    obj = build / "unit.o"
+    subprocess.run(["/usr/bin/cc", "-c", unit, "-o", obj], check=True)
+    # The retained source is deliberately insufficient to rebuild this object.
+    unit.unlink()
+    keep = (
+        source,
+        pinned,
+        recent,
+        orphan,
+        modified,
+        wrong_magic,
+        alternate,
+        legacy,
+        custom,
+        personal,
+        obj,
+        venv / "pyvenv.cfg",
+    )
+
+    # Use O_NOATIME so the assertions do not turn old files into recent ones.
+    def contents(path: Path) -> bytes:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOATIME), "rb") as file:
+            return file.read()
+
+    retained = {path: contents(path) for path in keep}
+    env = {
+        **os.environ,
+        "PATH": f"{venv / 'bin'}:{os.environ['PATH']}",
+        "VIRTUAL_ENV": str(venv),
+        "PYTHONPATH": f"{root}:{hooks}",
+        "PYTHONHOME": str(root),
+        "PYTHONOPTIMIZE": "2",
+        "PYTHONNODEBUGRANGES": "1",
+        "PYTHONPYCACHEPREFIX": str(base / "redirected-cache"),
+    }
+    output = subprocess.check_output([cli, root, *PRESSURE], env=env, cwd=root, text=True)
+    for path, (replay_source, original, mode, level) in eligible.items():
+        row = line(output, "evicted", path)
+        assert f"invalidation={mode} optimize={level}" in row, row
+        assert not path.exists(), path
+        # Reconstruct using retained inputs and the reported recipe. The saved
+        # bytes are used only for the test comparison.
+        with tempfile.TemporaryDirectory(prefix=".fsgc-replay-", dir=cache_dir) as work:
+            replay = Path(work) / "rebuilt.pyc"
+            build_pyc(replay_source, replay, mode, level)
+            rebuilt = replay.read_bytes()
+            digest = hashlib.sha256(rebuilt).hexdigest()
+            assert f"sha256={digest}" in row, row
+            assert rebuilt == original, path
+            os.link(replay, path)
+        print(row)
+    for path, reason in (
+        (pinned, "pin"),
+        (recent, "recent access"),
+        (orphan, "No such file"),
+        (modified, "did not reproduce exact bytes"),
+        (wrong_magic, "did not reproduce exact bytes"),
+        (alternate, "did not reproduce exact bytes"),
+    ):
+        row = line(output, "suggest", path)
+        assert reason in row, row
+        print(row)
+    for path, label in ((build, "C/C++ Build Output"), (venv, "Python Virtualenv")):
+        candidate_row = line(output, "candidate", path)
+        assert label in candidate_row, candidate_row
+        row = line(output, "suggest", path)
+        assert "recovery not established" in row, row
+        print(candidate_row)
+        print(row)
+    assert {path: contents(path) for path in keep} == retained
+    assert not sentinel.exists()
+    assert not (base / "redirected-cache").exists()
+    print(
+        f"{len(eligible)} exact reconstructions, {len(keep)} preserved files, 0 execution markers"
+    )
+
+
+def local_tool_failures(cli: Path, base: Path) -> None:
+    root = base / "tools"
+    root.mkdir()
+    source = root / "example.py"
+    source.write_text("answer = 42\n")
+    stamp(source, OLD, OLD)
+    subprocess.run([*PYTHON, "-m", "py_compile", source], check=True)
+    cache = next(root.glob("__pycache__/*.pyc"))
+    original = cache.read_bytes()
+    stamp(cache, OLD, OLD)
+    wrong = base / "wrong-python"
+    wrong.write_text("#!/bin/sh\n/usr/bin/cat >/dev/null\nexit 0\n")
+    wrong.chmod(0o755)
+    empty = base / "empty-bin"
+    empty.mkdir()
+    for replacement, target, reason in (
+        (wrong, Path(PYTHON[0]).resolve(), "did not reproduce exact bytes"),
+        (empty, Path("/usr/bin"), "No such file"),
+    ):
+        output = subprocess.check_output(
+            [
+                "/usr/bin/unshare",
+                "--mount",
+                "--net",
+                "--propagation",
+                "private",
+                "/bin/sh",
+                "-ec",
+                '/usr/bin/mount --bind "$1" "$2"\nshift 2\nexec "$@"',
+                "sh",
+                replacement,
+                target,
+                cli,
+                root,
+                *PRESSURE,
+            ],
+            text=True,
+        )
+        assert cache.exists(), output
+        row = line(output, "suggest", cache)
+        assert reason in row, row
+        assert cache.read_bytes() == original
+        stamp(cache, OLD, OLD)
+        print(row)
+
+    for path, reason in ((cache, "bytecode"), (source, "source")):
+        # UID 65534 differs from the effective UID used by this privileged test.
+        os.chown(path, 65534, -1)
+        row = line(run(cli, root, *PRESSURE), "suggest", cache)
+        assert f"{reason} is owned by another user" in row, row
+        assert cache.read_bytes() == original
+        os.chown(path, os.geteuid(), -1)
+        stamp(cache, OLD, OLD)
+        print(row)
+    replacement_source = base / "replacement.py"
+    replacement_source.write_bytes(source.read_bytes())
+    stamp(replacement_source, OLD, OLD)
+    with subprocess.Popen(
+        [
+            "/usr/bin/strace",
+            "-qq",
+            "-e",
+            "trace=renameat2",
+            "-e",
+            "inject=renameat2:delay_exit=2s:when=1",
+            "-o",
+            base / "rename.trace",
+            cli,
+            root,
+            *PRESSURE,
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as process:
+        deadline = time.monotonic() + 5
+        while not list(cache.parent.glob(".fsgc-quarantine-*/item")):
+            assert process.poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        # Replace the retained source with identical bytes and timestamps but a
+        # different inode while eviction is paused just after staging the cache.
+        source.rename(base / "original.py")
+        replacement_source.rename(source)
+        output, _ = process.communicate(timeout=5)
+        assert process.returncode == 0
+    row = line(output, "suggest", cache)
+    assert "item changed after staging" in row, row
+    assert cache.read_bytes() == original
+    assert not list(cache.parent.glob(".fsgc-quarantine-*"))
+    print(row)
+    print("5 refusal cases across unavailable, wrong, foreign-owned, and replaced inputs")
 
 
 def stamp(path: Path, atime: int, mtime: int) -> None:
@@ -269,14 +539,21 @@ def mount_boundary(cli: Path, base: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
-    parser.add_argument(
-        "--mount-only", action="store_true", help="run in a private mount namespace"
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--mount-only", action="store_true", help="run in a private mount namespace")
+    modes.add_argument("--local-only", action="store_true", help="verify offline local recovery")
+    modes.add_argument(
+        "--local-tool-failures", action="store_true", help="requires root and mount namespaces"
     )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="fsgc-installed-", dir="/mnt/data") as tmp:
         base = Path(tmp)
         if args.mount_only:
             mount_boundary(args.cli.resolve(), base)
+        elif args.local_only:
+            local_provider(args.cli.resolve(), base)
+        elif args.local_tool_failures:
+            local_tool_failures(args.cli.resolve(), base)
         else:
             streaming(args.cli.resolve(), base)
             ranking(args.cli.resolve(), base)

@@ -28,6 +28,8 @@ Put done tasks into the Archive.
 
 ## Archive
 
+- [x] Verify CPython bytecode ownership, eviction, and offline replay for Rust PR #2. See `plans/rust-product-protocol.md`.
+
 - [x] Complete the Rust discovery and ranking stage for PR #2. See `plans/rust-product-protocol.md`.
 
 - [x] Implement the Rust streaming discovery and recovery-verified pressure protocol. See #1 and `plans/rust-product-protocol.md`.
