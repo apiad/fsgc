@@ -334,11 +334,12 @@ def streaming(cli: Path, base: Path) -> None:
     cold = subprocess.check_output(
         [
             "/usr/bin/strace",
+            "-f",
             "-qq",
             "-s",
             "512",
             "-e",
-            "trace=openat2,write",
+            "trace=openat2,write,execve",
             "-o",
             trace,
             cli,
@@ -349,7 +350,8 @@ def streaming(cli: Path, base: Path) -> None:
     syscalls = trace.read_text()
     assert cold.splitlines()[1] == line(cold, "candidate", cache), cold
     assert syscalls.index('write(1, "candidate ') < syscalls.index('"costly", {'), syscalls[:4096]
-    assert cold.index("\ndiscovery ") < cold.index("\nverified "), cold
+    assert cold.index("\nverified ") < cold.index("\ndiscovery "), cold
+    assert syscalls.count('execve("/usr/bin/python3",') == 1, syscalls[:4096]
     assert cold.count("\nverified bytes=") == 1, cold
 
     hints = base / "previous.paths"
@@ -363,6 +365,9 @@ def streaming(cli: Path, base: Path) -> None:
     assert warm.splitlines()[1] == first, warm
     assert "hints_rejected=4" in warm, warm
     assert warm.count(f'path="{pyc}"') == 3, warm
+    assert warm.index("\nverified ") < warm.index("\ndiscovery "), warm
+    dry = run(cli, root, "--auto", "--dry-run", "--hints", hints)
+    assert dry.index("\ndiscovery ") < dry.index("\nverified "), dry
     # Change the evidence after recording the hint; create a candidate missed by preflight.
     source.write_text("answer = 43\n")
     fresh = costly / "new" / "build" / "first.o"
@@ -373,7 +378,7 @@ def streaming(cli: Path, base: Path) -> None:
     line(stale, "candidate", fresh.parent)
     print("cold", cold.splitlines()[1], flush=True)
     print("warm", first, flush=True)
-    print("strace confirmed first candidate precedes opening costly; one proof after discovery")
+    print("strace confirmed first candidate precedes opening costly; one compiler execution and proof before inventory")
 
 
 def ranking(cli: Path, base: Path) -> None:
@@ -542,15 +547,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--stream-only", action="store_true", help="verify streaming proof order")
     modes.add_argument("--mount-only", action="store_true", help="run in a private mount namespace")
     modes.add_argument("--local-only", action="store_true", help="verify offline local recovery")
     modes.add_argument(
         "--local-tool-failures", action="store_true", help="requires root and mount namespaces"
     )
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="fsgc-installed-", dir="/mnt/data") as tmp:
+    with tempfile.TemporaryDirectory(prefix="fsgc-installed-", dir=os.environ.get("TMPDIR", "/mnt/data")) as tmp:
         base = Path(tmp)
-        if args.mount_only:
+        if args.stream_only:
+            streaming(args.cli.resolve(), base)
+        elif args.mount_only:
             mount_boundary(args.cli.resolve(), base)
         elif args.local_only:
             local_provider(args.cli.resolve(), base)

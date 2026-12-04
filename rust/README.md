@@ -507,21 +507,46 @@ sudo -n unshare --mount --propagation private python3 rust/tests/installed_scan.
   /mnt/data/fsgc-scan-installed/bin/fsgc --mount-only
 ```
 
-The latency runner uses equivalent fresh local trees with 8,000 ordinary files
-and old CPython bytecode, then repeats against the same tree. Pass a Python
-interpreter with the repo's Python requirements installed.
+Normal review can verify the first eligible CPython bytecode candidate during
+discovery. It tries up to four local proofs in discovery order and stops early
+after a success. The verified event describes the evidence at that time. The
+ranked review reuses the result for the same discovered file snapshot. Automatic
+runs, including dry runs, finish inventory and rank before provider checks.
+
+The latency runner creates fresh equivalent trees for each CLI, then repeats
+against that tree. The ordinary fixture includes 8,000 ordinary files and a
+root bytecode cache. The wide/deep variant includes 40,000 ordinary files, a
+90-level branch with sibling files, and a second bytecode cache. It checks
+equality at the cache-directory level and reports native Rust counts alongside
+Python proposal item counts.
 
 ```bash
-python3 rust/bench/latency.py --rust /mnt/data/fsgc-build/release/fsgc \
-  --python /path/to/venv/bin/python --scratch /mnt/data
+python3 rust/bench/latency.py --rust /mnt/data/installed/bin/fsgc \
+  --before /mnt/data/baseline/bin/fsgc --python .venv/bin/python \
+  --scratch /mnt/data --logs /mnt/data/fsgc-latency-logs --fixture wide-deep \
+  --trials 3 > /mnt/data/fsgc-latency.csv
 ```
 
-Timings include startup and are taken when stdout delivers the first candidate
-(Rust discovery event or Python proposal header) and the first verified
-allocated bytes. Python runs its shipped full scan and only replaces the
-interactive selector with an empty selection. Python has no recovery-proof
-event. Cold and warm refer to application trail state and repeat reads. The
-runner does not flush the kernel page cache.
+Omit `--fixture` for the ordinary tree and `--before` to skip the baseline. Pass
+`--trace-network --trials 1` for a separate syscall audit. Trace overhead affects
+timings. Pass `--real-root` for review of a bounded existing path, with Python's
+trail disabled and Rust hints omitted.
+
+Timings include startup and are taken when stdout delivers the Rust candidate
+event or first Python proposal row, inventory completion (`discovery` or
+`Scanned`), and the Rust verified allocated-byte event. Python has no recovery
+proof and exposes no equivalent skipped-entry counter. It runs its shipped full
+scan and renders the proposal. The benchmark replaces the interactive selector
+with a recorder that returns an empty selection. Rust runs in normal review
+mode with probe and body budgets set to zero.
+
+Cold means no hints file or prior trail. Warm supplies paths from the prior Rust
+candidate stream or reuses the Python trail. The Rust walk still inventories the
+tree. Python can reuse cached subtree results. Both runs use natural OS caching,
+including cache effects from fixture creation. Sampled peak RSS sums the CLI and
+its live descendants every 2 ms, can miss short peaks, and counts shared resident
+pages in each process's RSS. Run `make rust-stream-test` for an installed release
+check of event ordering and compiler invocation count.
 
 ### Previous implementation measurements
 

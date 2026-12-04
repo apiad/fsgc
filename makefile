@@ -68,3 +68,11 @@ rust-executor-test: rust-build
 	  sudo -n unshare --mount --propagation private /bin/bash \
 	    "$$PWD/rust/tests/executor_volume.sh" "$$installed/fsgc" \
 	    "$$PWD/rust/tests/executor_volume.py" "$$(id -u)" "$$(id -g)" "$$test_dir"
+
+.PHONY: rust-stream-test
+
+rust-stream-test: rust-build
+	@set -eu; target="$${CARGO_TARGET_DIR:-rust/target}"; \
+	  installed=$$(mktemp -d); trap 'rm -rf -- "$$installed"' EXIT; \
+	  install "$$target/release/fsgc" "$$installed/fsgc"; \
+	  TMPDIR="$$installed" /usr/bin/python3 rust/tests/installed_scan.py "$$installed/fsgc" --stream-only

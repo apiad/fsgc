@@ -129,6 +129,15 @@ fn run(args: Args) -> io::Result<()> {
         .as_deref()
         .map(|directory| downloads::Recovery::open(&root, &args.root, directory));
     let mut quarantines = Vec::new();
+    let mut early = BTreeMap::new();
+    let mut early_verified = false;
+
+    // Normal review may show one proof during discovery. Automatic runs need
+    // complete inventory and fresh proofs in ranked order, including dry runs.
+    let mut offline = providers::PublicBudget {
+        probes: 0,
+        bytes: 0,
+    };
 
     let mut scan = discovery::walk(
         &root,
@@ -142,7 +151,31 @@ fn run(args: Args) -> io::Result<()> {
                 item.label(),
                 start.elapsed().as_micros(),
                 item.path
-            ))
+            ))?;
+            if !args.auto
+                && !early_verified
+                && early.len() < 4
+                && matches!(item.kind, Kind::Bytecode)
+                && item.eligibility(now).is_ok()
+                && !early.contains_key(&item.path)
+            {
+                let proof = providers::inspect(&root, item, now, &mut offline, None);
+                if let Ok(proof) = &proof {
+                    early_verified = true;
+                    print(format_args!(
+                        "verified bytes={} elapsed_us={} path={:?} proof={}",
+                        proof.bytes,
+                        start.elapsed().as_micros(),
+                        item.path,
+                        proof.detail
+                    ))?;
+                }
+                early.insert(
+                    item.path.clone(),
+                    ((item.inode, item.change, item.atime, item.mtime), proof),
+                );
+            }
+            Ok(())
         },
         |path| quarantines.push(path),
     )?;
@@ -262,6 +295,7 @@ fn run(args: Args) -> io::Result<()> {
                 "inside Git checkout selected for whole-worktree evaluation",
             ))
         } else {
+            let mut already_reported = false;
             let proof = if matches!(item.kind, Kind::Download) {
                 match &recovery {
                     Some(Ok(recovery)) if args.dry_run || evict_at.is_some() => {
@@ -274,11 +308,21 @@ fn run(args: Args) -> io::Result<()> {
                         "no eligible protected recovery root; remote origin is suggest-only",
                     )),
                 }
+            } else if let Some((snapshot, proof)) = early.remove(&item.path)
+                && matches!(item.kind, Kind::Bytecode)
+                && item.eligibility(now).is_ok()
+                && snapshot == (item.inode, item.change, item.atime, item.mtime)
+            {
+                // Already reported successful proof at the time it ran.
+                already_reported = true;
+                proof
             } else {
                 providers::inspect(&root, item, now, &mut budget, evict_at)
             };
             proof.map(|proof| {
-                verified_bytes = Some(proof.bytes);
+                if !already_reported {
+                    verified_bytes = Some(proof.bytes);
+                }
                 proof.detail
             })
         };

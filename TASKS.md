@@ -27,6 +27,8 @@ Put done tasks into the Archive.
 
 ## Archive
 
+- [x] Stream the first local review proof and benchmark Rust and Python discovery.
+
 - [x] Complete the Rust pressure executor and installed release acceptance checks.
 
 - [x] Verify and reclaim inactive Rust Downloads with protected local copies. (2026-12-04) (See `plans/rust-product-protocol.md`.)

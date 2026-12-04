@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux Rust CLI preview with streaming suggestions, per-item recovery proofs, and pressure-gated eviction of verified CPython bytecode and crates.io archives.
 - Rust scan previews for known roots and optional prior-run path hints, mount-scoped walks, and gross and incremental allocated-byte estimates.
 
+### Changed
+
+- Rust review can report verified local bytecode during discovery and reuse that
+  proof in the ranked suggestions.
+
 ### Fixed
 
 - Rust CPython eviction checks ownership and revalidates the retained source in scope through staging. It requires the compiler to return the exact bytes and reports the settings for offline replay.

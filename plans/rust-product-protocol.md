@@ -53,3 +53,11 @@ destructive operation while holding file leases. Preserve the Python package.
 - [x] Apply integer filesystem pressure thresholds and retain the explicit byte override.
 - [x] Serialize mutations, audit decisions and recover durable quarantines conservatively.
 - [x] Verify installed release fixtures and provider round trips locally.
+
+## Speed stage
+
+- [x] Stream a bounded local proof during normal review and reuse it in the ranked
+  report. Keep proof and executor order for automatic modes.
+- [x] Exercise installed proof ordering and compiler invocation count in CI.
+- [x] Compare release binaries and the Python CLI on matching ordinary trees,
+  recording the inventory, proposal, proof, and process-exit milestones.
