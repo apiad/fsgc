@@ -52,6 +52,7 @@ def fixture(path: Path, wide: bool) -> set[str]:
         cache = project / "__pycache__"
         expected.add(str(cache.relative_to(path)))
         for entry in cache.iterdir():
+            entry.chmod(0o644)
             os.utime(entry, (old, old))
         os.utime(cache, (old, old))
     for number in range(2000 if wide else 400):
