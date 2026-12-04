@@ -88,3 +88,17 @@ See [`AGENTS.md`](AGENTS.md) for orientation if you're an AI agent picking up th
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Rust CLI preview
+
+The Rust CLI runs on Linux 5.6+ with a current stable Rust toolchain. The Python
+package and its installed command remain available during the transition.
+
+```bash
+CARGO_TARGET_DIR=/mnt/data/fsgc-build make rust-build
+/mnt/data/fsgc-build/release/fsgc ~/projects
+/mnt/data/fsgc-build/release/fsgc ~/.cargo --auto --dry-run --min-free-bytes 5368709120
+```
+
+See the [Rust CLI guide](rust/README.md) for proof rules, pressure handling, and
+measurements.

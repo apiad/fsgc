@@ -28,6 +28,8 @@ Put done tasks into the Archive.
 
 ## Archive
 
+- [x] Implement the Rust streaming discovery and recovery-verified pressure protocol. See #1 and `plans/rust-product-protocol.md`.
+
 - [x] **Behavioral abandonment heuristics.** Parallel `behaviors.yaml` catalog (Stale Code Project / Old Download / Forgotten Archive / Old Large ML Weights). REVIEW section in proposal, typed-`yes` confirmation gate, `review: true` JSONL journal flag, trail roundtrip for stale_dir matches. Spec: `plans/abandonment-heuristics-design.md`. (2026-06-08)
 - [x] **Fast scan: signature-derived MCTS priors + wall-clock budget.** Engine builds `directory_priors` from signature literals at startup; scanner select_node gains tier 1.5 (cold-cache exploration priority). Default `--budget 10` (configurable, `--full` opts out). 12 new tests. On `~/`: 0.46 GB across 9 groups in 10 s, surfacing browser caches + Python venvs first. Spec: `plans/fast-scan-priors-and-budget.md`. (2026-06-08)
 - [x] **Trail cache rewrite on beaver-db:** Removed scattered `.gctrail` files (deleted 383 from the workspace), replaced with single `~/.cache/fsgc/trails.db` keyed by absolute path. In-memory cache layer dodges beaver's reactor-thread contention. Fingerprint short-circuit on `os.stat` cache hit; **18.5 GB tree dropped 100 s → 22 s on warm cache (5×)**. Top children now record `(name, score, size)` so MCTS tier-2 picks where garbage was found, not where bytes are. New `fsgc inspect` / `fsgc cleanup-trails` / `fsgc scan --no-cache`. (2026-06-08)

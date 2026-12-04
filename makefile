@@ -19,3 +19,15 @@ docs-serve:
 
 docs-deploy:
 	@uv run mkdocs gh-deploy --force
+
+.PHONY: rust-build rust-check rust-test
+
+rust-build:
+	cargo build --locked --release --manifest-path rust/Cargo.toml
+
+rust-check:
+	cargo fmt --manifest-path rust/Cargo.toml -- --check
+	cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+
+rust-test:
+	cargo test --locked --manifest-path rust/Cargo.toml

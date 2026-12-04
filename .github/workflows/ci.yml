@@ -25,6 +25,13 @@ jobs:
       - name: Run tests
         run: make test
 
+  rust:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make rust-check rust-test
+
   publish:
     needs: test
     if: github.event_name == 'release' && github.event.action == 'published'
