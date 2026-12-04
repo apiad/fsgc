@@ -531,7 +531,7 @@ impl Discovery<'_> {
             // Nonblocking open prevents a FIFO supplied as a hints file from stalling discovery.
             let file = fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NONBLOCK)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOATIME)
                 .open(hints)?;
             if !file.metadata()?.is_file() {
                 return Err(io::Error::other("hints must be a regular file"));

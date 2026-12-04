@@ -422,9 +422,14 @@ def ranking(cli: Path, base: Path) -> None:
     (pinned_bytecode.parent.parent / ".fsgc-pin").touch()
     stamp(unknown, 0, OLD)
     stamp(active, RECENT, OLD)
+    hints = root / "previous.paths"
+    hints.write_text("recent/.ruff_cache\n")
+    stamp(hints, OLD, OLD)
     output = run(
         cli,
         root,
+        "--hints",
+        str(hints),
         "--auto",
         "--dry-run",
         "--min-free-bytes",
@@ -432,6 +437,7 @@ def ranking(cli: Path, base: Path) -> None:
         "--remote-probes",
         "0",
     )
+    assert hints.stat().st_atime_ns == OLD * 10**9
     outer_row = line(output, "suggest", outer)
     child_row = line(output, "suggest", child)
     assert outer_row.startswith("suggest tier=Local")

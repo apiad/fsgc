@@ -515,7 +515,8 @@ Rust makes a bounded preliminary pass over known cache and build paths near
 ROOT and, when it is below ROOT, the current user's home. Use
 `fsgc ROOT --hints previous.paths` to preview prior paths first. Put one path
 relative to ROOT per line in priority order, using the filesystem's path
-bytes. Filenames with newlines cannot be expressed in this file. Supply this
+bytes. The hints file must be a regular file readable with `O_NOATIME`.
+Filenames with newlines cannot be expressed in this file. Supply this
 list from a prior run or choose promising directories manually. The CLI
 accepts up to 128 hints from the first 64 KiB, checks each path within the
 selected mount without symlinks, and previews at most 32 immediate entries
