@@ -587,17 +587,14 @@ impl<'a> Quarantine<'a> {
             file_snapshot,
             recipe: recipe.into(),
         };
+        let record = serde_yaml::to_string(&intent).map_err(io::Error::other)?;
         let mut journal = open_at(
             dir.as_raw_fd(),
             Path::new("intent"),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             NO_XDEV | NO_SYMLINKS | BENEATH,
         )?;
-        journal.write_all(
-            serde_yaml::to_string(&intent)
-                .map_err(io::Error::other)?
-                .as_bytes(),
-        )?;
+        journal.write_all(record.as_bytes())?;
         journal.sync_all()?;
         sync_directory(&dir)?;
         sync_directory(parent)?;
@@ -686,8 +683,9 @@ pub fn recover(root: &Root, path: &Path) -> io::Result<&'static str> {
     {
         return Err(io::Error::other("untrusted quarantine intent"));
     }
-    let intent: Intent =
-        serde_yaml::from_slice(&bytes(&journal, 32 * 1024)?).map_err(io::Error::other)?;
+    let intent: Intent = serde_yaml::from_slice(&bytes(&journal, 32 * 1024)?).map_err(|error| {
+        io::Error::other(format!("invalid quarantine record; preserved: {error}"))
+    })?;
     let name = OsString::from_vec(intent.name);
     let filename = Path::new(&name);
     if !matches!(

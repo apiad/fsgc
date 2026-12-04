@@ -61,3 +61,11 @@ destructive operation while holding file leases. Preserve the Python package.
 - [x] Exercise installed proof ordering and compiler invocation count in CI.
 - [x] Compare release binaries and the Python CLI on matching ordinary trees,
   recording the inventory, proposal, proof, and process-exit milestones.
+
+## Git worktree restart verification
+
+- [x] Identify the race between publishing the intent filename and writing its contents.
+- [x] Exercise empty intent, short write, durable intent, authorized partial removal, and completed removal on the installed release CLI.
+- [x] Reproduce the empty-intent parse error on the prior release. Run the five
+  deterministic crash cases twice against freshly installed release copies
+  and run `make rust-check rust-test`.

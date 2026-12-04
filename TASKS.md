@@ -86,4 +86,6 @@ Put done tasks into the Archive.
 - [x] Refactor the `/research` command into a 3-phase workflow with researcher and reporter subagents. (2026-02-28)
 - [x] Consolidate the `/task/*` commands into a single `/task` command. (2026-02-28)
 
+- [x] Verify Git worktree journal crash recovery (PR #2, see plans/rust-product-protocol.md). (2026-12-04)
+
 > Done tasks go here, in the order they where finished, with a finished date.

@@ -48,7 +48,13 @@ rust-github-test: rust-build
 	@set -eu; target="$${CARGO_TARGET_DIR:-rust/target}"; \
 	  installed=$$(mktemp -d); trap 'rm -rf -- "$$installed"' EXIT; \
 	  install "$$target/release/fsgc" "$$installed/fsgc"; \
-	  /usr/bin/python3 rust/tests/github_roundtrip.py "$$installed/fsgc"
+	  set -- "$$installed/fsgc"; \
+	  if [ "$${FSGC_GIT_CRASH_TEST:-}" = 1 ]; then \
+	    $(CC) -std=gnu11 -Wall -Wextra -Werror -shared -fPIC \
+	      rust/tests/github_crash.c -o "$$installed/github_crash.so" -ldl; \
+	    set -- "$$@" "$$installed/github_crash.so"; \
+	  fi; \
+	  /usr/bin/python3 rust/tests/github_roundtrip.py "$$@"
 
 .PHONY: rust-downloads-test
 

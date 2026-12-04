@@ -40,8 +40,10 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Restore public artifacts with the installed release CLI
         run: make rust-public-test
-      - name: Restore a public GitHub worktree with the installed release CLI
-        run: FSGC_GIT_CRASH_TEST=1 make rust-github-test
+      - name: Restore a GitHub worktree and verify deterministic journal crash recovery
+        env:
+          FSGC_GIT_CRASH_TEST: "1"
+        run: make rust-github-test
       - name: Restore a Download from a protected copy with the installed release CLI
         run: make rust-downloads-test
 

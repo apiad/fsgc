@@ -52,7 +52,7 @@ def contents(directory):
     return snapshot
 
 
-def run(cli, base):
+def run(cli, base, crash_library):
     scope = base / "scope"
     scope.mkdir()
     main, linked = scope / "main", scope / "linked"
@@ -124,47 +124,70 @@ def run(cli, base):
     assert (store / "logs/refs/stash").read_bytes() == stash_log
     assert git("-C", main, "cat-file", "-t", unique) == "commit"
 
-    if os.environ.get("FSGC_GIT_CRASH_TEST") == "1":
+    if crash_library:
         args = [cli, scope, "--auto", "--min-free-bytes", "18446744073709551615",
                 "--git-quiescent"]
         env = {**ENV, "TMPDIR": str(base)}
-        for record, absent, message in (
-            ("intent", False, "Git removal had no durable authorization"),
-            ("authorized", False, "interrupted Git removal"),
-            ("authorized", True, "Git checkout and registration absent"),
+        for phase, record, absent, message in (
+            ("empty-intent", "intent", False, "invalid quarantine record; preserved: missing field `parent`"),
+            ("short-intent", "intent", False, "invalid quarantine record; preserved"),
+            ("durable-intent", "intent", False, "Git removal had no durable authorization"),
+            ("authorized", "authorized", False, "interrupted Git removal"),
+            ("removed", "authorized", True, "Git checkout and registration absent"),
         ):
             add()
             age(linked, metadata)
-            with subprocess.Popen(
-                ["strace", "-D", "-qq", "-e", "inject=fsync:delay_exit=1s:when=1+1",
-                 "-o", base / f"git-{record}.trace", *args],
-                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            ) as process:
-                deadline = time.monotonic() + 40
-                while not (list(scope.glob(f".fsgc-quarantine-*/{record}"))
-                           and linked.exists() != absent and metadata.exists() != absent):
-                    assert process.poll() is None, process.communicate()
-                    assert time.monotonic() < deadline
-                    time.sleep(0.01)
-                os.kill(process.pid, signal.SIGKILL)
-                process.communicate(timeout=10)
-                assert process.returncode == -signal.SIGKILL
-            partial = record == "authorized" and not absent
-            if partial:
-                # Model Git having unlinked one file before an interrupted remove.
+            crashed = subprocess.run(
+                args, env={**env, "LD_PRELOAD": str(crash_library),
+                           "FSGC_TEST_SCOPE": str(scope), "FSGC_TEST_CRASH": phase},
+                timeout=60, text=True, capture_output=True,
+            )
+            assert crashed.returncode == -signal.SIGKILL, (phase, crashed)
+            journal, = scope.glob(".fsgc-quarantine-*")
+            record_path = journal / record
+            record_bytes = record_path.read_bytes()
+            incomplete = phase in {"empty-intent", "short-intent"}
+            if incomplete:
+                assert record_bytes == (b"" if phase == "empty-intent" else b"paren"), phase
+            else:
+                assert record_bytes, phase
+            assert linked.exists() != absent and metadata.exists() != absent, phase
+            if not absent:
+                assert contents(linked) == expected, phase
+                registration = contents(metadata)
+
+            unresolved = incomplete or phase == "authorized"
+            if incomplete:
+                # A quarantine without a usable record may contain unknown data.
+                (journal / "unknown").write_bytes(b"keep this")
+            if phase == "authorized":
+                # The authorization boundary precedes Git. Model Git having
+                # unlinked only one file and left the registration in place.
                 (linked / "README").unlink()
             restart = subprocess.run(args, env=env, text=True, timeout=15, capture_output=True)
-            assert (restart.returncode != 0) == partial, restart
+            assert (restart.returncode != 0) == unresolved, (phase, restart)
             assert message in restart.stdout and "restart recovery only" in restart.stdout, restart
+            assert f"evicted=0 quarantines=1 unresolved={int(unresolved)} " in restart.stdout, restart
+            assert linked.exists() != absent and metadata.exists() != absent, phase
+            if not absent:
+                remaining = dict(expected)
+                if phase == "authorized":
+                    del remaining["README"]
+                assert contents(linked) == remaining and contents(metadata) == registration, phase
             journals = list(scope.glob(".fsgc-quarantine-*"))
-            if partial:
-                assert len(journals) == 1 and not (linked / "README").exists()
-                journals[0].rename(base / "retained-partial-journal")
+            if unresolved:
+                assert journals == [journal] and record_path.read_bytes() == record_bytes, phase
+                if incomplete:
+                    assert (journal / "unknown").read_bytes() == b"keep this"
+                journal.rename(base / f"retained-{phase}-journal")
             else:
-                assert not journals
-            assert linked.exists() != absent and metadata.exists() != absent
+                assert not journals, phase
+            assert git("-C", main, "rev-parse", f"refs/heads/{BRANCH}") == commit
             assert git("-C", main, "rev-parse", "refs/heads/local-only") == unique
-            print(f"Git restart: {message}; shared refs retained", flush=True)
+            assert git("-C", main, "rev-parse", "refs/stash") == unique
+            assert (store / "logs/refs/stash").read_bytes() == stash_log
+            assert git("-C", main, "cat-file", "-t", unique) == "commit"
+            print(f"Git restart {phase}: {message}; shared refs retained", flush=True)
             if not absent:
                 discard()
 
@@ -240,4 +263,5 @@ def run(cli, base):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="fsgc-github-") as directory:
-        run(Path(sys.argv[1]).resolve(), Path(directory))
+        crash_library = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else None
+        run(Path(sys.argv[1]).resolve(), Path(directory).resolve(), crash_library)

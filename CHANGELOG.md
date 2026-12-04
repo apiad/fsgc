@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rust restart recovery explicitly reports when it preserves a quarantine with an invalid journal.
+
 - Rust CPython eviction checks ownership and revalidates the retained source in scope through staging. It requires the compiler to return the exact bytes and reports the settings for offline replay.
 
 ### Removed
