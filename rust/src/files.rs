@@ -740,7 +740,6 @@ pub fn recover(root: &Root, path: &Path) -> io::Result<&'static str> {
         return Err(io::Error::other("untrusted quarantine directory"));
     }
     let (record, journal) = quarantine_record(&dir)?;
-    quarantine_contents(&dir, record, true)?;
     let authorized = record == "authorized";
     let journal_meta = journal.metadata()?;
     if journal_meta.uid() != meta.uid()
@@ -752,6 +751,8 @@ pub fn recover(root: &Root, path: &Path) -> io::Result<&'static str> {
     let intent: Intent = serde_yaml::from_slice(&bytes(&journal, 32 * 1024)?).map_err(|error| {
         io::Error::other(format!("invalid quarantine record; preserved: {error}"))
     })?;
+    // Diagnose an interrupted journal write before inspecting adjacent entries.
+    quarantine_contents(&dir, record, true)?;
     let name = OsString::from_vec(intent.name);
     let filename = Path::new(&name);
     if !matches!(
