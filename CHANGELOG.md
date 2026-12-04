@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Rust automatic eviction enters below 10% available blocks, stops at 12%, and serializes and audits commits per UID and volume. Interrupted authorized operations leave durable recovery records.
+
+- Rust can reclaim inactive large Downloads under pressure when an opt-in protected directory retains an exact independent copy.
+
+- Rust can verify and remove an inactive, quiescent GitHub linked worktree under space pressure while retaining the shared Git repository. Standalone repositories remain suggestions.
+
+- Rust public eviction supports verified regular Hugging Face model snapshot copies and streams anonymous public proofs under a configurable per-run byte budget.
+
+- Linux Rust CLI preview with streaming suggestions, per-item recovery proofs, and pressure-gated eviction of verified CPython bytecode and crates.io archives.
+- Rust scan previews for known roots and optional prior-run path hints, mount-scoped walks, and gross and incremental allocated-byte estimates.
+
+### Changed
+
+- Rust review can report verified local bytecode during discovery and reuse that
+  proof in the ranked suggestions.
+
+### Fixed
+
+- Refuse eviction of linked Git worktrees with nonstandard `.git` pointer modes and reject symlinks in Rust hints file paths without touching their access times.
+
+- Rust restart recovery explicitly reports when it preserves a quarantine with an invalid journal.
+- Preserve supported ownership and inode metadata during Rust eviction, retain selected bytecode sources for the run, and keep a durable recipe through quarantine cleanup.
+- Keep previews free of target atime changes on supported filesystems and eviction leases, and bound direct anonymous GitHub ref and pack requests.
+
+- Rust CPython eviction checks ownership and revalidates the retained source in scope through staging. It requires the compiler to return the exact bytes and reports the settings for offline replay.
+
 ### Removed
 - **`fsgc cleanup-trails` subcommand.** Its job — scrubbing `.gctrail` files scattered by the pre-v0.4 trail format — has been done for everyone running an up-to-date fsgc, and the only remaining hook (`--drop-cache`) is trivially replaceable with `rm ~/.cache/fsgc/trails.db`. Carrying it forward kept a misleading legacy story in every help screen.
 

@@ -88,3 +88,24 @@ See [`AGENTS.md`](AGENTS.md) for orientation if you're an AI agent picking up th
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Rust CLI preview
+
+Install the unpublished Linux Rust CLI from a full source checkout with a
+current stable Rust toolchain. From the repository root, use
+`cargo install --locked --path rust` to install `fsgc` into Cargo's bin
+directory. The Python CLI also installs a command named `fsgc`. Keep both
+available by giving Rust a separate install directory and using its full path.
+
+```bash
+install_root="$PWD/rust/target/installed"
+cargo install --locked --path rust --root "$install_root"
+cli="$install_root/bin/fsgc"
+"$cli" --help
+"$cli" . --auto --dry-run --remote-probes 0
+```
+
+Rust takes the scan directory as a positional argument, which defaults to the
+current directory. The Python entry point is `fsgc scan`. See the
+[Rust CLI guide](rust/README.md) for requirements, pressure thresholds,
+provider limits and recovery instructions.

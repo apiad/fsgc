@@ -16,6 +16,8 @@ Put done tasks into the Archive.
 
 ## Active Tasks
 
+- [x] Fix the Rust PR #2 independent review blockers. (See plan: plans/rust-final-review.md)
+- [x] Fix the Rust PR #2 final-review findings. (See plan: plans/rust-final-review.md)
 - [ ] Update PyPI trusted-publisher config from `apiad/gc` → `apiad/fsgc` before the next release (https://pypi.org/manage/project/fsgc/settings/publishing/). The GitHub redirect keeps clones working but `uv publish` will fail OIDC verification on the next tag until this is changed. (See `know-how/releasing.md`.)
 
 ### Sweep safety + speed (from 2026-06-08 audit)
@@ -27,6 +29,22 @@ Put done tasks into the Archive.
 ---
 
 ## Archive
+
+- [x] Stream the first local review proof and benchmark Rust and Python discovery.
+
+- [x] Complete the Rust pressure executor and installed release acceptance checks.
+
+- [x] Verify and reclaim inactive Rust Downloads with protected local copies. (2026-12-04) (See `plans/rust-product-protocol.md`.)
+
+- [x] Verify and restore an independently recoverable GitHub linked worktree for Rust PR #2. See `plans/rust-product-protocol.md`.
+
+- [x] Verify and restore public Cargo archives and Hugging Face model snapshot files for Rust PR #2. See `plans/rust-product-protocol.md`.
+
+- [x] Verify CPython bytecode ownership, eviction, and offline replay for Rust PR #2. See `plans/rust-product-protocol.md`.
+
+- [x] Complete the Rust discovery and ranking stage for PR #2. See `plans/rust-product-protocol.md`.
+
+- [x] Implement the Rust streaming discovery and recovery-verified pressure protocol. See #1 and `plans/rust-product-protocol.md`.
 
 - [x] **Behavioral abandonment heuristics.** Parallel `behaviors.yaml` catalog (Stale Code Project / Old Download / Forgotten Archive / Old Large ML Weights). REVIEW section in proposal, typed-`yes` confirmation gate, `review: true` JSONL journal flag, trail roundtrip for stale_dir matches. Spec: `plans/abandonment-heuristics-design.md`. (2026-06-08)
 - [x] **Fast scan: signature-derived MCTS priors + wall-clock budget.** Engine builds `directory_priors` from signature literals at startup; scanner select_node gains tier 1.5 (cold-cache exploration priority). Default `--budget 10` (configurable, `--full` opts out). 12 new tests. On `~/`: 0.46 GB across 9 groups in 10 s, surfacing browser caches + Python venvs first. Spec: `plans/fast-scan-priors-and-budget.md`. (2026-06-08)
@@ -70,5 +88,7 @@ Put done tasks into the Archive.
 - [x] Rewrite the `README.md` to explain the opinionated framework and its key features. (2026-02-28)
 - [x] Refactor the `/research` command into a 3-phase workflow with researcher and reporter subagents. (2026-02-28)
 - [x] Consolidate the `/task/*` commands into a single `/task` command. (2026-02-28)
+
+- [x] Verify Git worktree journal crash recovery (PR #2, see plans/rust-product-protocol.md). (2026-12-04)
 
 > Done tasks go here, in the order they where finished, with a finished date.
