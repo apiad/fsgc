@@ -33,6 +33,8 @@ jobs:
       - run: make rust-check rust-test
       - name: Install syscall tracing for interruption tests
         run: command -v strace || sudo apt-get install -y strace
+      - name: Run installed final-review safety regressions
+        run: make rust-review-test
       - name: Check installed streaming proof order
         run: make rust-stream-test
       - name: Test installed pressure executor on a private volume

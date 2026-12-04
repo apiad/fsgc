@@ -91,8 +91,14 @@ MIT — see [LICENSE](LICENSE).
 
 ## Rust CLI preview
 
-The Rust CLI runs on Linux 5.6+ with a current stable Rust toolchain. The Python
-package and its installed command remain available during the transition.
+Build the unpublished Rust crate from the full checkout with a current stable
+Rust toolchain. The review fixtures were tested with Rust 1.96 on x86-64 Linux
+6.8 and ext4. The CLI requires Linux `openat2` and procfs, and the proof
+providers use `/usr/bin/python3`, `/usr/bin/git` and GNU `/usr/bin/timeout`.
+Eviction also depends on the filesystem's metadata, locking and durability
+features. The Python package and its installed command remain available.
+Both executables are named `fsgc`, so use the Rust binary's full path during
+verification.
 
 ```bash
 CARGO_TARGET_DIR=/mnt/data/fsgc-build make rust-build

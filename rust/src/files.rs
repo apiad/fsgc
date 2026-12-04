@@ -59,6 +59,12 @@ impl Root {
         Ok(Self { path, file })
     }
 
+    pub fn open_no_symlinks(path: &Path) -> io::Result<Self> {
+        let mut root = Self::open(std::path::absolute(path)?)?;
+        root.path = fs::read_link(fd_path(&root.file))?;
+        Ok(root)
+    }
+
     pub fn directory(&self) -> io::Result<File> {
         self.file.try_clone()
     }
@@ -267,20 +273,21 @@ pub fn open_leaf(dir: &File, name: &Path) -> io::Result<File> {
     )
 }
 
+pub fn open_directory(dir: &File) -> io::Result<File> {
+    open_at(
+        dir.as_raw_fd(),
+        Path::new("."),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOATIME,
+        NO_XDEV | NO_SYMLINKS | BENEATH,
+    )
+}
+
 // A directory cookie lets the scan release its descriptors while visiting deep children.
 pub struct Entries(*mut libc::DIR);
 
 impl Entries {
     pub fn open(dir: &File, offset: libc::c_long) -> io::Result<Self> {
-        let open = |flags| open_at(dir.as_raw_fd(), Path::new("."), flags, NO_XDEV | BENEATH);
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY;
-        let file = open(flags | libc::O_NOATIME).or_else(|e| {
-            if e.raw_os_error() == Some(libc::EPERM) {
-                open(flags)
-            } else {
-                Err(e)
-            }
-        })?;
+        let file = open_directory(dir)?;
         let stream = unsafe { libc::fdopendir(file.as_raw_fd()) };
         if stream.is_null() {
             return Err(io::Error::last_os_error());
@@ -398,6 +405,7 @@ pub fn ordinary(meta: &Metadata, file: &File) -> bool {
         && meta.nlink() == 1
         && matches!(meta.mode() & 0o7777, 0o644 | 0o600)
         && attrs == 0
+        && plain_inode_flags(file)
 }
 
 pub fn ignore_lease_signal() {
