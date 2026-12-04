@@ -541,8 +541,10 @@ with a recorder that returns an empty selection. Rust runs in normal review
 mode with probe and body budgets set to zero.
 
 Cold means no hints file or prior trail. Warm supplies paths from the prior Rust
-candidate stream or reuses the Python trail. The Rust walk still inventories the
-tree. Python can reuse cached subtree results. Both runs use natural OS caching,
+candidate stream or repeats with the same Python trail location. The Rust walk
+still inventories the tree. Python's empty-selection path returns before
+flushing the trail, so repeat runs can show zero trail hits. The runner reports
+observed Python hit counts. Both runs use natural OS caching,
 including cache effects from fixture creation. Sampled peak RSS sums the CLI and
 its live descendants every 2 ms, can miss short peaks, and counts shared resident
 pages in each process's RSS. Run `make rust-stream-test` for an installed release

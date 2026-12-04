@@ -17,7 +17,10 @@ import json
 import fsgc.__main__ as cli
 
 def report(groups):
-    paths = sorted({str(node.path) for group in groups for node in group["nodes"]})
+    paths = sorted({
+        str(item.path) for group in groups
+        for item in group.get("nodes", group.get("matches", []))
+    })
     print("benchmark selection=" + json.dumps(paths), flush=True)
     return []
 
@@ -75,7 +78,15 @@ def measure(
     command: list[str], env: dict[str, str], root: Path, engine: str, log: Path
 ) -> dict[str, str | int]:
     metrics: dict[str, str | int] = dict.fromkeys(
-        ("first_candidate_ms", "first_verified_bytes_ms", "inventory_ms", "skipped"), "N/A"
+        (
+            "first_candidate_ms",
+            "first_verified_bytes_ms",
+            "inventory_ms",
+            "skipped",
+            "python_trail_hits",
+            "python_trail_lookups",
+        ),
+        "N/A",
     )
     items = set()
     candidates = 0
@@ -124,6 +135,11 @@ def measure(
                         metrics["first_verified_bytes_ms"] = elapsed
                     if line.startswith(("discovery candidates=", "Scanned ")):
                         metrics["inventory_ms"] = elapsed
+                    if line.startswith("Scanned ") and (
+                        hits := re.search(r"cache: (\d+)/(\d+)", line)
+                    ):
+                        metrics["python_trail_hits"] = int(hits[1])
+                        metrics["python_trail_lookups"] = int(hits[2])
                     if line.startswith("discovery candidates="):
                         metrics["skipped"] = int(re.search(r"\bskipped=(\d+)", line)[1])
                         metrics["inventory_candidates"] = int(
