@@ -3,6 +3,7 @@ use crate::{
     discovery::{Item, pinned},
     executor::Attempt,
     files::{self, Lease, Root},
+    metadata_cache,
     venv::{self, Inventory, refuse},
 };
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -26,6 +27,7 @@ struct Member {
     meta: Metadata,
     target: Option<PathBuf>,
     hash: Option<Vec<u8>>,
+    keep_link: bool,
 }
 type Manifest = BTreeMap<PathBuf, Member>;
 
@@ -77,7 +79,11 @@ fn snapshot(env: &Root, inv: Option<&Inventory>, kind: &str) -> io::Result<Manif
                 pending.push(path.clone());
             } else {
                 if !inv.map_or_else(
-                    || cargo_cache::generated(kind, &path) && meta.is_file(),
+                    || {
+                        (cargo_cache::generated(kind, &path)
+                            || metadata_cache::generated(kind, &path))
+                            && meta.is_file()
+                    },
                     |i| i.generated(&path),
                 ) {
                     return Err(refuse(format!("outside package inventory: {path:?}")));
@@ -110,13 +116,34 @@ fn snapshot(env: &Root, inv: Option<&Inventory>, kind: &str) -> io::Result<Manif
                     return Err(refuse(format!("special file: {path:?}")));
                 }
             }
-            manifest.insert(path, Member { meta, target, hash });
+            manifest.insert(
+                path,
+                Member {
+                    meta,
+                    target,
+                    hash,
+                    keep_link: false,
+                },
+            );
         }
     }
     for p in inv.into_iter().flat_map(|i| i.expected.keys()) {
         if !manifest.contains_key(p) && p.extension() != Some(std::ffi::OsStr::new("pyc")) {
             return Err(refuse(format!("installed file is missing: {p:?}")));
         }
+    }
+    let mut links = BTreeMap::<(u64, u64), u64>::new();
+    for m in manifest
+        .values()
+        .filter(|m| m.meta.is_file() && m.meta.nlink() > 1)
+    {
+        *links.entry((m.meta.dev(), m.meta.ino())).or_default() += 1;
+    }
+    for m in manifest.values_mut() {
+        m.keep_link = m.meta.is_file()
+            && links
+                .get(&(m.meta.dev(), m.meta.ino()))
+                .is_some_and(|n| *n < m.meta.nlink());
     }
     Ok(manifest)
 }
@@ -154,6 +181,9 @@ fn archive(env: &Root, manifest: &Manifest, out: &File, limit: u64) -> io::Resul
     tar.append_data(&mut top, files::name(&env.path), io::empty())?;
     let mut link_targets = BTreeMap::new();
     for (p, member) in manifest {
+        if member.keep_link {
+            continue;
+        }
         let mut header = tar::Header::new_gnu();
         header.set_metadata(&member.meta);
         let path = files::name(&env.path).join(p);
@@ -205,6 +235,7 @@ fn verify_archive(path: &Path, top: &Path, manifest: &Manifest) -> io::Result<()
         let rel = entry.strip_prefix(top).map_err(io::Error::other)?;
         let m = manifest
             .get(rel)
+            .filter(|m| !m.keep_link)
             .ok_or_else(|| refuse("unexpected archive member"))?;
         let h = e.header();
         let ty = h.entry_type();
@@ -231,13 +262,18 @@ fn verify_archive(path: &Path, top: &Path, manifest: &Manifest) -> io::Result<()
     }
     // Consume the gzip footer so a truncated or corrupt trailer also fails.
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
-    if seen.len() != manifest.len() {
+    if seen.len() != manifest.values().filter(|m| !m.keep_link).count() {
         return Err(refuse("incomplete recovery archive"));
     }
     Ok(())
 }
 fn purge(stage: &Root, manifest: &Manifest) -> io::Result<()> {
     let mut after_unlink = BTreeMap::new();
+    let retained: BTreeSet<&Path> = manifest
+        .iter()
+        .filter(|(_, m)| m.keep_link)
+        .flat_map(|(p, _)| p.ancestors())
+        .collect();
     for (path, m) in manifest.iter().rev() {
         let parent = stage.parent(&stage.path.join(path))?;
         let current = files::fd_path(&parent).join(files::name(path));
@@ -246,6 +282,9 @@ fn purge(stage: &Root, manifest: &Manifest) -> io::Result<()> {
         let expected = after_unlink.get(&key).unwrap_or(&m.meta);
         if !files::same_inode(&meta, expected) || (!meta.is_dir() && !unchanged(&meta, expected)) {
             return Err(refuse(format!("staged entry changed: {path:?}")));
+        }
+        if retained.contains(path.as_path()) {
+            continue;
         }
         if meta.is_dir() {
             fs::remove_dir(&current)?;
@@ -263,13 +302,18 @@ fn purge(stage: &Root, manifest: &Manifest) -> io::Result<()> {
             fs::remove_file(current)?;
         }
     }
-    fs::remove_dir(&stage.path)
+    if retained.is_empty() {
+        fs::remove_dir(&stage.path)?;
+    }
+    Ok(())
 }
 
 pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<PathBuf> {
     let project = item.path.parent().unwrap();
     let cargo = cargo_cache::candidate(item);
-    if !(venv::candidate(item) || cargo) || pinned(&item.path) {
+    let metadata_cache = metadata_cache::candidate(item);
+    let cache = cargo || metadata_cache;
+    if !(venv::candidate(item) || cache) || pinned(&item.path) {
         return Err(refuse("pinned or outside a disposable worktree"));
     }
     let parent = root.parent(&item.path)?;
@@ -289,6 +333,11 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
             return Err(refuse("Cargo cache markers changed"));
         }
         cargo_cache::lock_profile(&parent)?
+    } else if metadata_cache {
+        if metadata_cache::kind(root, &item.path) != Some(item.kind) {
+            return Err(refuse("metadata cache markers changed"));
+        }
+        metadata_cache::locks(item.kind, &parent)?
     } else {
         match files::open_regular(&env.directory()?, Path::new(".lock"), false) {
             Ok(lock) => {
@@ -301,7 +350,7 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
             Err(e) => return Err(e),
         }
     };
-    let inventory = (!cargo).then(|| Inventory::load(root, item)).transpose()?;
+    let inventory = (!cache).then(|| Inventory::load(root, item)).transpose()?;
     if inventory.as_ref().is_some_and(|i| i.uses_uv_lock) && _locks.is_empty() {
         return Err(refuse("missing uv environment lock"));
     }
@@ -311,6 +360,10 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
         project
             .parent()
             .and_then(Path::parent)
+            .ok_or_else(|| refuse("missing cache parent"))?
+    } else if metadata_cache {
+        project
+            .parent()
             .ok_or_else(|| refuse("missing cache parent"))?
     } else {
         project
@@ -323,19 +376,31 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
     {
         return Err(refuse("unprotected recovery parent"));
     }
-    let filename = if cargo {
+    let split = manifest.values().any(|m| m.keep_link);
+    let filename = if split {
+        "private-files.tar.gz"
+    } else if cache {
         "cache.tar.gz"
     } else {
         "environment.tar.gz"
     };
     let scratch = tempfile::Builder::new()
-        .prefix(if cargo { ".fsgc-cache-" } else { ".fsgc-venv-" })
+        .prefix(if cache { ".fsgc-cache-" } else { ".fsgc-venv-" })
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(files::fd_path(&store_parent))?;
     let name = files::name(scratch.path()).to_owned();
     let dir = files::open_entry(&store_parent, &name)?;
     let path = files::fd_path(&dir).join(filename);
     let archive_file = File::create_new(&path)?;
+    if split {
+        let mut recipe = File::create_new(files::fd_path(&dir).join("RESTORE.txt"))?;
+        writeln!(
+            recipe,
+            "Original directory: {:?}\n\nWith the original path vacant, copy the retained directory (preserving hard links and modes) to that original path. Then extract private-files.tar.gz into the original parent {:?}. Keep both recovery components. If cleanup was interrupted before finalization, the retained directory is named staged.",
+            item.path, project
+        )?;
+        recipe.sync_all()?;
+    }
     let free = u64::try_from(root.space()?.bytes()).unwrap_or(u64::MAX);
     let limit = free
         .saturating_sub(32 << 20)
@@ -358,7 +423,14 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
         return Err(refuse("worktree changed before commit"));
     }
     let recovery = store.join(&name).join(filename);
-    attempt.begin(&format!("extract {recovery:?} into {project:?}"))?;
+    if split {
+        attempt.begin(&format!(
+            "restore retained inodes and private archive per {:?}",
+            store.join(&name).join("RESTORE.txt")
+        ))?;
+    } else {
+        attempt.begin(&format!("extract {recovery:?} into {project:?}"))?;
+    }
     // Keep the verified recovery copy across interruption from this point on.
     let _retained = scratch.keep();
     files::rename(&parent, files::name(&item.path), &dir, Path::new("staged"))?;
@@ -379,7 +451,10 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
             || check.len() != manifest.len()
             || !manifest.iter().all(|(p, m)| {
                 check.get(p).is_some_and(|c| {
-                    unchanged(&m.meta, &c.meta) && m.hash == c.hash && m.target == c.target
+                    unchanged(&m.meta, &c.meta)
+                        && m.hash == c.hash
+                        && m.target == c.target
+                        && m.keep_link == c.keep_link
                 })
             })
         {
@@ -398,7 +473,10 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
             "{e}; inspect staged tree and retained archive at {recovery:?}"
         ))
     })?;
+    if split {
+        files::rename(&dir, Path::new("staged"), &dir, Path::new("retained"))?;
+    }
     files::sync_directory(&dir)?;
     attempt.committed.set(true);
-    Ok(recovery)
+    Ok(if split { store.join(&name) } else { recovery })
 }

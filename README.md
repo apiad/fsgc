@@ -66,3 +66,24 @@ into the original build profile.
 Run `make check test build` to validate the CLI. Deletion requires Linux
 openat2, file leases, birth timestamps, same-volume atomic rename and an
 owned, protected parent directory. Unsupported candidates stay in place.
+
+For a cache with external hard links, fsgc may print a recovery directory
+instead of a tar file. Keep its three parts together: `retained/` contains
+the original directory entries that already shared an inode with another
+path, `private-files.tar.gz` holds the remaining files, and `RESTORE.txt`
+identifies the original path. With that path vacant, copy the retained tree
+there while preserving its existing links, then extract the archive in the
+original parent. For example, from a project's directory:
+
+```bash
+test ! -e .venv && test ! -L .venv &&
+  cp -alT -- "$recovery/retained" .venv &&
+  tar -xpf "$recovery/private-files.tar.gz"
+```
+
+The retained paths continue to refer to their original inodes. Removing
+an external wheel-cache name does not remove the recovery copy. Independent
+files remain independent. fsgc also recognizes signed mypy type-checker
+caches and uv's serialized public registry index. Unknown entries hold
+the whole candidate for review. Wheel archives and their lookup links stay
+in place when fsgc compacts a uv metadata index.

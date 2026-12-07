@@ -399,3 +399,103 @@ fn stdlib_environment_requires_its_local_base_interpreter() {
         assert_eq!(env.exists(), !expected, "{output}");
     }
 }
+
+#[test]
+fn metadata_caches_keep_unknown_entries_and_restore_their_generated_data() {
+    let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
+    for mypy in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("cache");
+        let (unit, entry, tag) = if mypy {
+            (
+                "3.12",
+                "pkg/sample.meta.json",
+                "\n# This file is a cache directory tag automatically created by mypy.",
+            )
+        } else {
+            ("simple-v21", "pypi/demo.rkyv", "")
+        };
+        let dir = base.join(unit);
+        let file = dir.join(entry);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            base.join("CACHEDIR.TAG"),
+            format!("Signature: 8a477f597d28d172789f06886806bc55{tag}\n"),
+        )
+        .unwrap();
+        if !mypy {
+            fs::create_dir(base.join("archive-v0")).unwrap();
+            fs::write(base.join(".lock"), b"").unwrap();
+        }
+        let bytes = vec![3; 2 << 20];
+        fs::write(&file, &bytes).unwrap();
+        fs::write(dir.join("notes.txt"), b"experiment").unwrap();
+        age_tree(&base, 10);
+        let kept = run(tmp.path(), &["--auto", "1b"]);
+        assert!(
+            dir.join("notes.txt").exists() && kept.contains("outside package inventory"),
+            "{kept}"
+        );
+        fs::remove_file(dir.join("notes.txt")).unwrap();
+        age_tree(&base, 10);
+        let result = run(tmp.path(), &["--auto", "1b"]);
+        assert!(!dir.exists() && result.contains("Removed"), "{result}");
+        let a = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path().join("cache.tar.gz"))
+            .find(|p| p.is_file())
+            .unwrap();
+        tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(a).unwrap()))
+            .unpack(&base)
+            .unwrap();
+        assert_eq!(fs::read(file).unwrap(), bytes);
+        if !mypy {
+            assert!(base.join("archive-v0").is_dir());
+        }
+    }
+}
+
+#[test]
+fn shared_payload_survives_eviction_of_its_external_cache_name() {
+    use std::os::unix::fs::MetadataExt;
+    let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let project = environment(tmp.path(), "shared", 20, 4 << 20);
+    let env = project.join(".venv");
+    let payload = Path::new("lib/python3.13/site-packages/demo.py");
+    let external = tmp.path().join("cached-package-file");
+    fs::hard_link(env.join(payload), &external).unwrap();
+    let inode = fs::metadata(&external).unwrap().ino();
+    fs::write(env.join("bin/activate"), vec![7; 1 << 20]).unwrap();
+    age_tree(&project, 20);
+    let output = auto_env(tmp.path(), &project);
+    assert!(!env.exists() && output.contains("Removed"), "{output}");
+    let recovery = fs::read_dir(&project)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("private-files.tar.gz").is_file())
+        .unwrap();
+    assert!(recovery.join("RESTORE.txt").is_file());
+    assert_eq!(
+        fs::metadata(recovery.join("retained").join(payload))
+            .unwrap()
+            .ino(),
+        inode
+    );
+    fs::remove_file(external).unwrap();
+    // Restore into a vacant original location, then overlay the private files.
+    fs::rename(recovery.join("retained"), &env).unwrap();
+    tar::Archive::new(flate2::read::GzDecoder::new(
+        fs::File::open(recovery.join("private-files.tar.gz")).unwrap(),
+    ))
+    .unpack(&project)
+    .unwrap();
+    assert_eq!(fs::metadata(env.join(payload)).unwrap().ino(), inode);
+    assert_eq!(fs::read(env.join(payload)).unwrap(), vec![42; 4 << 20]);
+    assert_eq!(
+        fs::read(env.join("bin/activate")).unwrap(),
+        vec![7; 1 << 20]
+    );
+}

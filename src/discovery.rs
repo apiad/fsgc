@@ -56,7 +56,9 @@ fn family(path: &Path, root: &Root) -> Option<&'static str> {
         && root.entry(&path.parent()?.join("package.json")).is_ok()
     {
         Some("Node dependencies")
-    } else if path.ends_with(".cache/uv") || path.ends_with(".npm/_cacache") {
+    } else if let Some(kind) = crate::metadata_cache::kind(root, path) {
+        Some(kind)
+    } else if path.ends_with(".npm/_cacache") {
         Some("Package cache")
     } else if let Some(kind) = crate::cargo_cache::kind(root, path) {
         Some(kind)
@@ -227,7 +229,11 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
         }
         if matches!(
             item.kind,
-            "Python environment" | crate::cargo_cache::DEPS | crate::cargo_cache::INCREMENTAL
+            "Python environment"
+                | crate::cargo_cache::DEPS
+                | crate::cargo_cache::INCREMENTAL
+                | crate::metadata_cache::UV
+                | crate::metadata_cache::MYPY
         ) {
             item.days = now.saturating_sub(latest.max(0) as u64) / 86400;
         }

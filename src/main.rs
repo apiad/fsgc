@@ -2,6 +2,7 @@ mod cargo_cache;
 mod discovery;
 mod executor;
 mod files;
+mod metadata_cache;
 mod venv;
 mod venv_archive;
 use clap::Parser;
@@ -83,6 +84,7 @@ fn size(n: u64) -> String {
 fn allowed(i: &Item) -> bool {
     venv::candidate(i)
         || cargo_cache::candidate(i)
+        || metadata_cache::candidate(i)
         || (i.keeper.is_some() && i.days >= 30 && i.blocks > 0)
 }
 fn clean(root: &Root, item: &Item, log: &File) -> io::Result<u64> {
@@ -94,7 +96,10 @@ fn clean(root: &Root, item: &Item, log: &File) -> io::Result<u64> {
         fatal: Cell::new(false),
         committed: Cell::new(false),
     };
-    let outcome = if item.kind == "Python environment" || cargo_cache::candidate(item) {
+    let outcome = if item.kind == "Python environment"
+        || cargo_cache::candidate(item)
+        || metadata_cache::candidate(item)
+    {
         println!(
             "Checking {:?} · {} days × {} · score {}",
             item.path,
@@ -255,7 +260,7 @@ fn run(args: Args) -> io::Result<()> {
                 i.days,
                 if venv::candidate(i) {
                     "verify offline environment"
-                } else if cargo_cache::candidate(i) {
+                } else if cargo_cache::candidate(i) || metadata_cache::candidate(i) {
                     "verify build cache and retain archive"
                 } else if allowed(i) {
                     "verify local copy"
