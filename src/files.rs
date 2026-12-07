@@ -695,24 +695,23 @@ pub fn recover(root: &Root, path: &Path) -> io::Result<&'static str> {
                     .is_ok_and(|meta| recovery_snapshot(&meta) == snapshot)
             })
     };
-    let status;
     let quarantine = Quarantine {
         parent: &parent,
         dir,
         name: self::name(path).as_os_str().to_owned(),
     };
-    if staged.as_ref().is_ok_and(matches_item) && missing(&original) {
+    let status = if staged.as_ref().is_ok_and(matches_item) && missing(&original) {
         quarantine.restore(filename)?;
-        status = "restored staged file";
+        "restored staged file"
     } else if missing(&staged) && original.as_ref().is_ok_and(matches_item) {
-        status = "original file present";
+        "original file present"
     } else if authorized && missing(&staged) && missing(&original) {
-        status = "both names absent; no file changed during restart";
+        "both names absent; no file changed during restart"
     } else {
         return Err(io::Error::other(
             "quarantine identity or destination ambiguous; preserved",
         ));
-    }
+    };
     quarantine.close()?;
     Ok(status)
 }
