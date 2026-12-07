@@ -28,15 +28,14 @@ processed as they are discovered. See the [1.0 product
 specification](docs/v1.html) for the complete eligibility rules and roadmap.
 
 Scratch and linked-worktree environments must be at least one day old.
-An owner's home Git checkout with a locked project and a conventional
+An owned Git checkout under the home directory or a mounted data volume with a locked project and a conventional
 `.venv` becomes eligible after seven days. fsgc checks process references,
 service definitions, the local base interpreter and installed RECORD hashes.
 It checks installed versions against the project lock. Standalone environments
 under system temporary directories can qualify through their installed inventory
 and verified recovery archive. The archive contains the installed files, so
 restoration works when the original wheel cache is empty. Fixed Git commits
-and archive installs are recognized from local package metadata. Directory
-installs, unknown files, local changes and restricted process visibility
+and archive installs are recognized from local package metadata. Editable installs qualify when their local source directory stays inside the project, outside the environment, and its project name matches the distribution. Unknown files, local changes and restricted process visibility
 keep the environment in place.
 On hosts that restrict access to procfs, the operator can grant the scanner
 process-inspection permissions for the duration of a run.

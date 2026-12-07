@@ -335,6 +335,9 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
         return Err(refuse("staged directory identity changed"));
     }
     let validate = || -> io::Result<()> {
+        if let Some(inventory) = &inventory {
+            inventory.verify_sources()?;
+        }
         venv::idle(project)?;
         let check = snapshot(&staged, inventory.as_ref(), item.kind)?;
         if pinned(&item.path)

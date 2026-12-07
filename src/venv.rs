@@ -44,7 +44,9 @@ pub fn candidate(item: &Item) -> bool {
     };
     item.days >= 7
         && item.path.ends_with(".venv")
-        && home().is_ok_and(|h| project.starts_with(h))
+        && (home().is_ok_and(|h| project.starts_with(h))
+            || project.starts_with("/mnt")
+            || project.starts_with("/media"))
         && project.join("pyproject.toml").is_file()
         && project.join("uv.lock").is_file()
         && project.ancestors().any(|d| d.join(".git").is_dir())
@@ -202,8 +204,22 @@ fn record_path(site: &Path, name: &str) -> io::Result<PathBuf> {
 pub struct Inventory {
     pub expected: BTreeMap<PathBuf, Option<Vec<u8>>>,
     site: PathBuf,
+    editable_sources: Vec<(PathBuf, fs::Metadata)>,
 }
 impl Inventory {
+    pub fn verify_sources(&self) -> io::Result<()> {
+        for (path, meta) in &self.editable_sources {
+            if !files::same_inode(
+                meta,
+                &Root::open_no_symlinks(path)?.directory()?.metadata()?,
+            ) {
+                return Err(refuse(format!(
+                    "editable source directory changed: {path:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
     pub fn load(root: &Root, item: &Item) -> io::Result<Self> {
         let project = item.path.parent().unwrap();
         let read = |path: &Path, limit: u64| -> io::Result<String> {
@@ -263,18 +279,12 @@ impl Inventory {
         let site = &sites[0];
         let site_rel = site.strip_prefix(&item.path).unwrap();
         let mut expected = BTreeMap::new();
+        let mut editable_sources = Vec::new();
         let mut count = 0;
         for entry in fs::read_dir(site)? {
             let dir = entry?.path();
             if dir.extension() != Some(OsStr::new("dist-info")) {
                 continue;
-            }
-            match read(&dir.join("direct_url.json"), 256 << 10) {
-                Ok(text) if !packaged_source(&text) => {
-                    return Err(refuse(format!("editable or unrecognized source: {dir:?}")));
-                }
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => (),
             }
             let meta = read(&dir.join("METADATA"), 4 << 20)?;
             let name = meta
@@ -285,6 +295,51 @@ impl Inventory {
                 .lines()
                 .find_map(|l| l.strip_prefix("Version: "))
                 .unwrap_or("");
+            match read(&dir.join("direct_url.json"), 256 << 10) {
+                Ok(text) if !packaged_source(&text) => {
+                    let data: serde_json::Value =
+                        serde_json::from_str(&text).map_err(io::Error::other)?;
+                    let source = data["url"]
+                        .as_str()
+                        .and_then(|u| u.strip_prefix("file://"))
+                        .map(Path::new)
+                        .filter(|s| {
+                            s.is_absolute()
+                                && s.starts_with(project)
+                                && !s.starts_with(&item.path)
+                                && !s.components().any(|c| matches!(c, Component::ParentDir))
+                        })
+                        .ok_or_else(|| {
+                            refuse(format!("external or missing editable source: {dir:?}"))
+                        })?;
+                    if data["dir_info"]["editable"] != true
+                        || data.get("archive_info").is_some()
+                        || data.get("vcs_info").is_some()
+                    {
+                        return Err(refuse(format!("unrecognized package provenance: {dir:?}")));
+                    }
+                    let source_meta = Root::open_no_symlinks(source)?.directory()?.metadata()?;
+                    let project_metadata: toml::Value =
+                        read(&source.join("pyproject.toml"), 4 << 20)?
+                            .parse()
+                            .map_err(io::Error::other)?;
+                    if project_metadata
+                        .get("project")
+                        .and_then(|p| p.get("name"))
+                        .and_then(toml::Value::as_str)
+                        .map(normalized)
+                        .as_deref()
+                        != Some(&normalized(name))
+                    {
+                        return Err(refuse(format!(
+                            "editable project identity is uncertain: {dir:?}"
+                        )));
+                    }
+                    editable_sources.push((source.to_owned(), source_meta));
+                }
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => (),
+            }
             if name.is_empty()
                 || version.is_empty()
                 || packages
@@ -332,6 +387,7 @@ impl Inventory {
         Ok(Self {
             expected,
             site: site_rel.into(),
+            editable_sources,
         })
     }
     pub fn generated(&self, p: &Path) -> bool {

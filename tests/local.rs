@@ -317,3 +317,54 @@ fn cargo_cache_keeps_unknown_files_and_restores_a_verified_build_artifact() {
     .unwrap();
     assert_eq!(fs::read(deps.join(artifact)).unwrap(), bytes);
 }
+
+#[test]
+fn editable_package_requires_retained_project_identity_and_preserves_source() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let project = environment(tmp.path(), "editable", 20, 2 << 20);
+    let env = project.join(".venv");
+    let info = env.join("lib/python3.13/site-packages/demo-1.dist-info");
+    let source = project.join("src-package");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("source.py"), "local-only work").unwrap();
+    fs::write(
+        source.join("pyproject.toml"),
+        "[project]\nname='different'\n",
+    )
+    .unwrap();
+    let provenance = serde_json::json!({"url": format!("file://{}",source.display()),"dir_info":{"editable":true}}).to_string();
+    fs::write(info.join("direct_url.json"), &provenance).unwrap();
+    let record = fs::read_to_string(info.join("RECORD")).unwrap();
+    let record = record
+        .lines()
+        .map(|line| {
+            if line.starts_with("demo-1.dist-info/direct_url.json,") {
+                format!(
+                    "demo-1.dist-info/direct_url.json,sha256={},{}",
+                    URL_SAFE_NO_PAD.encode(Sha256::digest(provenance.as_bytes())),
+                    provenance.len()
+                )
+            } else {
+                line.into()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(info.join("RECORD"), record).unwrap();
+    age_tree(&project, 20);
+    let refused = auto_env(tmp.path(), &project);
+    assert!(
+        refused.contains("editable project identity is uncertain") && env.is_dir(),
+        "{refused}"
+    );
+    fs::write(source.join("pyproject.toml"), "[project]\nname='demo'\n").unwrap();
+    let removed = auto_env(tmp.path(), &project);
+    assert!(removed.contains("Removed") && !env.exists(), "{removed}");
+    assert_eq!(
+        fs::read_to_string(source.join("source.py")).unwrap(),
+        "local-only work"
+    );
+}
