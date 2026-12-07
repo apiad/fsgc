@@ -44,7 +44,6 @@ fn digest(mut f: impl Read) -> io::Result<Vec<u8>> {
 fn snapshot(env: &Root, inv: Option<&Inventory>, kind: &str) -> io::Result<Manifest> {
     let mut manifest = Manifest::new();
     let mut pending = vec![PathBuf::new()];
-    let mut shared = BTreeSet::new();
     while let Some(rel) = pending.pop() {
         let dir = env.entry(&env.path.join(&rel))?;
         let mut entries = files::Entries::open(&dir)?;
@@ -94,9 +93,6 @@ fn snapshot(env: &Root, inv: Option<&Inventory>, kind: &str) -> io::Result<Manif
                         )));
                     }
                 } else if meta.is_file() {
-                    if meta.nlink() > 1 && !shared.insert((meta.dev(), meta.ino())) {
-                        return Err(refuse(format!("internal hard links: {path:?}")));
-                    }
                     let f = files::open_regular(&dir, Path::new(&name), false)?;
                     if !unchanged(&meta, &f.metadata()?) {
                         return Err(refuse("installation changed during inventory"));
@@ -156,6 +152,7 @@ fn archive(env: &Root, manifest: &Manifest, out: &File, limit: u64) -> io::Resul
     top.set_size(0);
     top.set_cksum();
     tar.append_data(&mut top, files::name(&env.path), io::empty())?;
+    let mut link_targets = BTreeMap::new();
     for (p, member) in manifest {
         let mut header = tar::Header::new_gnu();
         header.set_metadata(&member.meta);
@@ -166,6 +163,10 @@ fn archive(env: &Root, manifest: &Manifest, out: &File, limit: u64) -> io::Resul
         } else if member.meta.is_dir() {
             header.set_size(0);
             tar.append_data(&mut header, path, io::empty())?;
+        } else if let Some(first) = earlier_link(&mut link_targets, &member.meta, &path) {
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            tar.append_link(&mut header, path, first)?;
         } else {
             let f = files::open_regular(&env.parent(&env.path.join(p))?, files::name(p), false)?;
             if !unchanged(&member.meta, &f.metadata()?) {
@@ -176,8 +177,24 @@ fn archive(env: &Root, manifest: &Manifest, out: &File, limit: u64) -> io::Resul
     }
     tar.into_inner()?.finish()?.file.sync_all()
 }
+fn earlier_link(
+    seen: &mut BTreeMap<(u64, u64), PathBuf>,
+    m: &Metadata,
+    path: &Path,
+) -> Option<PathBuf> {
+    if !m.is_file() || m.nlink() < 2 {
+        return None;
+    }
+    let key = (m.dev(), m.ino());
+    if let Some(first) = seen.get(&key) {
+        return Some(first.clone());
+    }
+    seen.insert(key, path.to_owned());
+    None
+}
 fn verify_archive(path: &Path, top: &Path, manifest: &Manifest) -> io::Result<()> {
     let mut seen = BTreeSet::new();
+    let mut link_targets = BTreeMap::new();
     let mut archive = tar::Archive::new(GzDecoder::new(File::open(path)?));
     for e in archive.entries()? {
         let mut e = e?;
@@ -191,8 +208,11 @@ fn verify_archive(path: &Path, top: &Path, manifest: &Manifest) -> io::Result<()
             .ok_or_else(|| refuse("unexpected archive member"))?;
         let h = e.header();
         let ty = h.entry_type();
+        let earlier = earlier_link(&mut link_targets, &m.meta, &entry);
         let correct = if let Some(target) = &m.target {
             ty.is_symlink() && e.link_name()?.as_deref() == Some(target)
+        } else if let Some(first) = &earlier {
+            ty.is_hard_link() && e.link_name()?.as_deref() == Some(first.as_path()) && e.size() == 0
         } else if m.meta.is_dir() {
             ty.is_dir()
         } else {
@@ -202,7 +222,8 @@ fn verify_archive(path: &Path, top: &Path, manifest: &Manifest) -> io::Result<()
         {
             return Err(refuse("archive metadata verification failed"));
         }
-        if let Some(hash) = &m.hash
+        if earlier.is_none()
+            && let Some(hash) = &m.hash
             && digest(&mut e)? != *hash
         {
             return Err(refuse("archive content verification failed"));
@@ -216,11 +237,14 @@ fn verify_archive(path: &Path, top: &Path, manifest: &Manifest) -> io::Result<()
     Ok(())
 }
 fn purge(stage: &Root, manifest: &Manifest) -> io::Result<()> {
+    let mut after_unlink = BTreeMap::new();
     for (path, m) in manifest.iter().rev() {
         let parent = stage.parent(&stage.path.join(path))?;
         let current = files::fd_path(&parent).join(files::name(path));
         let meta = fs::symlink_metadata(&current)?;
-        if !files::same_inode(&meta, &m.meta) || (!meta.is_dir() && !unchanged(&meta, &m.meta)) {
+        let key = (m.meta.dev(), m.meta.ino());
+        let expected = after_unlink.get(&key).unwrap_or(&m.meta);
+        if !files::same_inode(&meta, expected) || (!meta.is_dir() && !unchanged(&meta, expected)) {
             return Err(refuse(format!("staged entry changed: {path:?}")));
         }
         if meta.is_dir() {
@@ -228,10 +252,13 @@ fn purge(stage: &Root, manifest: &Manifest) -> io::Result<()> {
         } else if meta.is_file() && path != Path::new(".lock") {
             let f = files::open_regular(&parent, files::name(path), false)?;
             let lease = Lease::acquire(&f, false)?;
-            if !unchanged(&m.meta, &f.metadata()?) || !lease.intact() {
+            if !unchanged(expected, &f.metadata()?) || !lease.intact() {
                 return Err(refuse("staged file is active"));
             }
             fs::remove_file(current)?;
+            if meta.nlink() > 1 {
+                after_unlink.insert(key, f.metadata()?);
+            }
         } else {
             fs::remove_file(current)?;
         }

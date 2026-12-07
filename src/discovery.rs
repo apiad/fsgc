@@ -191,6 +191,7 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
     }
     let mut ranked = Vec::new();
     for mut item in measures {
+        let mut linked = std::collections::HashMap::<(u64, u64), (u64, u64, u64)>::new();
         let mut latest = item.meta.mtime().max(crate::venv::project_time(&item.path));
         let mut pending = vec![item.path.clone()];
         while let Some(path) = pending.pop() {
@@ -202,6 +203,14 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
                 latest = latest.max(m.mtime());
                 if m.is_dir() && !files::recovery_name(files::name(&p).as_os_str()) {
                     pending.push(p);
+                } else if m.is_file() && m.nlink() > 1 {
+                    let group = linked.entry((m.dev(), m.ino())).or_insert((
+                        0,
+                        m.nlink(),
+                        m.blocks().saturating_mul(512),
+                    ));
+                    group.0 += 1;
+                    group.1 = group.1.max(m.nlink());
                 } else {
                     item.blocks = item.blocks.saturating_add(allocated(&m));
                 }
@@ -209,6 +218,11 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
             .is_err()
             {
                 skipped += 1;
+            }
+        }
+        for (observed, links, bytes) in linked.into_values() {
+            if observed == links {
+                item.blocks = item.blocks.saturating_add(bytes);
             }
         }
         if matches!(

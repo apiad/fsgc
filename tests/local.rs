@@ -293,6 +293,8 @@ fn cargo_cache_keeps_unknown_files_and_restores_a_verified_build_artifact() {
     let artifact = "libdemo-0123456789abcdef.rlib";
     let bytes = vec![1; 2 << 20];
     fs::write(deps.join(artifact), &bytes).unwrap();
+    let alias = "libalias-0123456789abcdef.rlib";
+    fs::hard_link(deps.join(artifact), deps.join(alias)).unwrap();
     fs::write(deps.join("experiment.notes"), b"retain").unwrap();
     age_tree(&target, 10);
     let output = run(tmp.path(), &["--auto", "1b"]);
@@ -316,6 +318,11 @@ fn cargo_cache_keeps_unknown_files_and_restores_a_verified_build_artifact() {
     .unpack(&profile)
     .unwrap();
     assert_eq!(fs::read(deps.join(artifact)).unwrap(), bytes);
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        fs::metadata(deps.join(artifact)).unwrap().ino(),
+        fs::metadata(deps.join(alias)).unwrap().ino()
+    );
 }
 
 #[test]
