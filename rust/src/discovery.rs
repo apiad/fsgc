@@ -268,6 +268,7 @@ fn hub_snapshot(path: &Path) -> Option<Kind> {
 }
 
 fn classify(
+    root: &Root,
     path: &Path,
     file: &File,
     meta: &Metadata,
@@ -286,6 +287,15 @@ fn classify(
                 "Git checkout"
             };
             return Some((Tier::GitHub, Kind::Review(label.into())));
+        }
+        if name == "node_modules"
+            && path != root.path
+            && root
+                .entry(&path.parent()?.join("package.json"))
+                .and_then(|f| f.metadata())
+                .is_ok_and(|m| m.is_file())
+        {
+            return Some((Tier::Public, Kind::Review("Node Dependencies".into())));
         }
         return sigs.classify(path, file, None);
     }
@@ -504,6 +514,7 @@ impl Discovery<'_> {
             return Ok(());
         }
         if let Some(class) = classify(
+            self.root,
             path,
             file,
             meta,
@@ -631,6 +642,7 @@ impl Discovery<'_> {
                 Err(e) => e.kind() != io::ErrorKind::NotFound,
             };
         let class = classify(
+            self.root,
             path,
             &dir,
             &meta,
@@ -712,6 +724,7 @@ pub fn walk(
     download_min_bytes: u64,
     mut candidate: impl FnMut(&Item) -> io::Result<()>,
     mut quarantine: impl FnMut(PathBuf),
+    mut visit: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<Scan> {
     let mut discovery = Discovery {
         root,
@@ -732,6 +745,7 @@ pub fn walk(
             hints_limited: false,
         },
     };
+    visit(&root.path)?;
     discovery.prioritize(hints, &mut candidate)?;
     let dir = root.directory()?;
     let mut path = root.path.clone();
@@ -822,6 +836,7 @@ pub fn walk(
                 frame.cursor = None;
                 open -= 1;
             }
+            visit(&path)?;
             let child = discovery.frame(&path, file, meta, frame.pinned, &mut candidate)?;
             open += usize::from(child.cursor.is_some());
             stack.push(child);
@@ -832,6 +847,7 @@ pub fn walk(
             discovery.record_shared(&path, &meta, frame.pinned);
         }
         if let Some(class) = classify(
+            root,
             &path,
             &file,
             &meta,

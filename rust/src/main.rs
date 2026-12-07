@@ -7,6 +7,7 @@ mod executor;
 mod files;
 mod github;
 mod providers;
+mod tui;
 
 use clap::Parser;
 use discovery::{Item, Kind, Tier};
@@ -14,7 +15,7 @@ use executor::{Attempt, Policy};
 use files::Root;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -76,7 +77,18 @@ fn run(args: Args) -> io::Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_secs() as i64;
-    let writable = args.auto && !args.dry_run;
+    let interactive = !args.auto && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let chosen = if interactive {
+        let root = Root::open_no_symlinks(&args.root)?;
+        let selected = tui::review(&root, &args, now)?;
+        if selected.is_empty() {
+            return print(format_args!("Kept all files."));
+        }
+        Some(selected)
+    } else {
+        None
+    };
+    let writable = interactive || args.auto && !args.dry_run;
     let root = if writable {
         Root::open(args.root.canonicalize()?)?
     } else {
@@ -91,9 +103,13 @@ fn run(args: Args) -> io::Result<()> {
             "scan root is within a reserved recovery path",
         ));
     }
-    let policy = args.min_free_bytes.map_or(Policy::Percent, Policy::Bytes);
+    let policy = if interactive {
+        Policy::Selected
+    } else {
+        args.min_free_bytes.map_or(Policy::Percent, Policy::Bytes)
+    };
     let initial = root.space()?;
-    let audit = if writable && initial.deficit(policy, true) > 0 {
+    let audit = if writable && (interactive || initial.deficit(policy, true) > 0) {
         if root.path == std::path::Path::new("/") {
             return Err(io::Error::other(
                 "choose a scan directory below / for eviction",
@@ -110,18 +126,20 @@ fn run(args: Args) -> io::Result<()> {
     };
     let entered = args.auto && initial.deficit(policy, true) > 0;
     let budget_bytes = initial.deficit(policy, false);
-    print(format_args!(
-        "pressure available_bytes={} available_blocks={} total_blocks={} block_bytes={} policy={} entered={entered} target_deficit_bytes={budget_bytes}",
-        initial.bytes(),
-        initial.available,
-        initial.total,
-        initial.unit,
-        args.min_free_bytes.map_or_else(
-            || "enter<10%,stop>=12%".into(),
-            |n| format!("byte_override={n}")
-        ),
-    ))?;
-    if writable && !entered {
+    if !interactive {
+        print(format_args!(
+            "pressure available_bytes={} available_blocks={} total_blocks={} block_bytes={} policy={} entered={entered} target_deficit_bytes={budget_bytes}",
+            initial.bytes(),
+            initial.available,
+            initial.total,
+            initial.unit,
+            args.min_free_bytes.map_or_else(
+                || "enter<10%,stop>=12%".into(),
+                |n| format!("byte_override={n}")
+            ),
+        ))?;
+    }
+    if writable && !interactive && !entered {
         return print(format_args!(
             "summary skipped_inventory=true evicted=0 reason=free-space target met (entry threshold)"
         ));
@@ -150,6 +168,9 @@ fn run(args: Args) -> io::Result<()> {
         args.hints.as_deref(),
         args.download_min_bytes,
         |item| {
+            if interactive {
+                return Ok(());
+            }
             print(format_args!(
                 "candidate tier={:?} provider={:?} elapsed_us={} path={:?}",
                 item.tier,
@@ -183,7 +204,13 @@ fn run(args: Args) -> io::Result<()> {
             Ok(())
         },
         |path| quarantines.push(path),
+        |_| Ok(()),
     )?;
+    if interactive && !quarantines.is_empty() {
+        return Err(io::Error::other(
+            "recovery pending; selected cleanup cancelled",
+        ));
+    }
     if !quarantines.is_empty() {
         let mut unresolved = 0;
         for path in &quarantines {
@@ -216,16 +243,18 @@ fn run(args: Args) -> io::Result<()> {
             };
         }
     }
-    print(format_args!(
-        "discovery candidates={} skipped={} mount_boundaries={} unranked={} shared_limit={} hints_rejected={} hints_limited={}",
-        scan.candidates,
-        scan.skipped,
-        scan.mounts,
-        scan.unranked,
-        scan.shared_limit,
-        scan.hints_rejected,
-        scan.hints_limited
-    ))?;
+    if !interactive {
+        print(format_args!(
+            "discovery candidates={} skipped={} mount_boundaries={} unranked={} shared_limit={} hints_rejected={} hints_limited={}",
+            scan.candidates,
+            scan.skipped,
+            scan.mounts,
+            scan.unranked,
+            scan.shared_limit,
+            scan.hints_rejected,
+            scan.hints_limited
+        ))?;
+    }
     scan.items.sort_unstable_by(|a, b| {
         a.rank(now)
             .cmp(&b.rank(now))
@@ -247,8 +276,14 @@ fn run(args: Args) -> io::Result<()> {
     let selection = scan.unranked == 0 && quarantines.is_empty();
     let mut retained_sources = BTreeSet::new();
     for item in &scan.items {
+        if let Some(selected) = &chosen
+            && (!matches!(item.kind, Kind::Bytecode)
+                || selected.get(&item.path) != Some(&(item.inode, item.change)))
+        {
+            continue;
+        }
         let available = root.space()?;
-        if writable && available.deficit(policy, false) == 0 {
+        if writable && !interactive && available.deficit(policy, false) == 0 {
             break;
         }
         let attempt = audit.as_ref().filter(|_| selection).map(|audit| Attempt {
@@ -409,19 +444,39 @@ fn run(args: Args) -> io::Result<()> {
                 item.tier, item.path, item.blocks,
             ))?;
         }
-        if let Some(bytes) = verified_bytes {
+        if let Some(bytes) = verified_bytes
+            && !interactive
+        {
             print(format_args!(
                 "verified bytes={bytes} elapsed_us={} path={:?} proof={detail}",
                 start.elapsed().as_micros(),
                 item.path
             ))?;
         }
-        report(action, &detail, model, &measurement)?;
+        if interactive {
+            let path = item.path.strip_prefix(&root.path).unwrap_or(&item.path);
+            if action == "evicted" {
+                print(format_args!(
+                    "Removed {}  {path:?}",
+                    tui::bytes(item.blocks)
+                ))?;
+            } else {
+                print(format_args!("{action}  {path:?}  {detail}"))?;
+            }
+        } else {
+            report(action, &detail, model, &measurement)?;
+        }
         if attempt.as_ref().is_some_and(|a| a.fatal.get()) {
             return Err(io::Error::other(format!("automatic run stopped: {detail}")));
         }
     }
     let available = root.space()?;
+    if let Some(selected) = chosen {
+        return print(format_args!(
+            "Removed {evicted} of {} selected bytecode files.",
+            selected.len()
+        ));
+    }
     let deficit = if entered {
         available.deficit(policy, false)
     } else {

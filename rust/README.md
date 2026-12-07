@@ -651,3 +651,17 @@ Rust's first event is preliminary. Python emits its first proposal after
 scanning and aggregation. These numbers compare time to visible output on
 this fixture. They do not measure equivalent internal scanner checkpoints or
 establish a throughput speedup on other trees.
+
+## Interactive project review
+
+Run the Rust executable as `fsgc` in a terminal to explore the current directory.
+The live tree follows the scanner. The review groups virtual environments, npm
+dependencies and Python caches by their outermost matching directory. Block
+sizes are allocated estimates. The separate bytecode amount covers files old
+enough to verify. Choose a number and confirm to remove only bytecode reproduced
+from retained source by the system interpreter. Enter keeps all files.
+Redirection and automatic runs use the line-oriented protocol.
+
+![Live traversal in a project directory](docs/terminal-exploration.png)
+
+![Dependency blocks and bytecode offered for verification](docs/terminal-review.png)

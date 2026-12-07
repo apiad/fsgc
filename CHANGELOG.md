@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Rust CLI shows a live directory tree on a terminal and lets the user select a dependency or cache block for verified bytecode cleanup.
+
 - Rust automatic eviction enters below 10% available blocks, stops at 12%, and serializes and audits commits per UID and volume. Interrupted authorized operations leave durable recovery records.
 
 - Rust can reclaim inactive large Downloads under pressure when an opt-in protected directory retains an exact independent copy.

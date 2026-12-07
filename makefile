@@ -90,4 +90,5 @@ rust-review-test: rust-build
 	@set -eu; target="$${CARGO_TARGET_DIR:-rust/target}"; \
 	  installed=$$(mktemp -d); trap 'rm -rf -- "$$installed"' EXIT; \
 	  install "$$target/release/fsgc" "$$installed/fsgc"; \
-	  /usr/bin/python3 -B rust/tests/final_review.py "$$installed/fsgc"
+	  /usr/bin/python3 -B rust/tests/final_review.py "$$installed/fsgc" && \
+	  /usr/bin/python3 -B rust/tests/terminal_review.py "$$installed/fsgc"

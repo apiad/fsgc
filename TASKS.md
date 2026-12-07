@@ -16,6 +16,8 @@ Put done tasks into the Archive.
 
 ## Active Tasks
 
+- [ ] Deliver the remaining incremental cleanup slices in [the terminal review plan](plans/terminal-review.md).
+
 - [x] Fix the Rust PR #2 independent review blockers. (See plan: plans/rust-final-review.md)
 - [x] Fix the Rust PR #2 final-review findings. (See plan: plans/rust-final-review.md)
 - [ ] Update PyPI trusted-publisher config from `apiad/gc` → `apiad/fsgc` before the next release (https://pypi.org/manage/project/fsgc/settings/publishing/). The GitHub redirect keeps clones working but `uv publish` will fail OIDC verification on the next tag until this is changed. (See `know-how/releasing.md`.)

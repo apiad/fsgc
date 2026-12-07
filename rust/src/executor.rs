@@ -18,6 +18,7 @@ impl Space {
 
     pub fn deficit(self, policy: Policy, entering: bool) -> u128 {
         match policy {
+            Policy::Selected => 0, // A manual selection has no free-space target.
             Policy::Bytes(target) => u128::from(target).saturating_sub(self.bytes()),
             Policy::Percent => {
                 let percent = if entering { 10 } else { 12 };
@@ -30,6 +31,7 @@ impl Space {
 
 #[derive(Clone, Copy)]
 pub enum Policy {
+    Selected,
     Bytes(u64),
     Percent,
 }
@@ -59,7 +61,7 @@ impl Attempt<'_> {
 
     pub fn remeasure(&self, root: &Root) -> io::Result<()> {
         let space = root.space()?;
-        if space.deficit(self.policy, false) == 0 {
+        if !matches!(self.policy, Policy::Selected) && space.deficit(self.policy, false) == 0 {
             return Err(io::Error::other("free-space target met before eviction"));
         }
         self.before.set(Some(space));
