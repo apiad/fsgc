@@ -20,7 +20,7 @@ space since the run began and reports any shortfall.
 
 The alpha measures dependency blocks and can remove a stale, independent
 numbered duplicate in Downloads when a native byte comparison confirms the
-retained sibling. It also checks inactive uv environments in scratch and
+retained sibling. It also checks inactive uv and standard-library virtual environments in scratch and
 linked worktrees. Within the selected scan root it checks measured environments
 in descending order of whole days since modification times independently
 allocated file bytes. A scan does not reset this age. Downloads are still
@@ -31,8 +31,8 @@ Scratch and linked-worktree environments must be at least one day old.
 An owned Git checkout under the home directory or a mounted data volume with a locked project and a conventional
 `.venv` becomes eligible after seven days. fsgc checks process references,
 service definitions, the local base interpreter and installed RECORD hashes.
-It checks installed versions against the project lock. Standalone environments
-under system temporary directories can qualify through their installed inventory
+It checks installed versions against the project lock. Standard-library environments must identify their local interpreter in pyvenv.cfg. uv environments must have an available uv lock. Standalone environments
+in recognized scratch directories can qualify through their installed inventory
 and verified recovery archive. The archive contains the installed files, so
 restoration works when the original wheel cache is empty. Fixed Git commits
 and archive installs are recognized from local package metadata. Editable installs qualify when their local source directory stays inside the project, outside the environment, and its project name matches the distribution. Unknown files, local changes and restricted process visibility

@@ -53,7 +53,7 @@ fn snapshot(env: &Root, inv: Option<&Inventory>, kind: &str) -> io::Result<Manif
             let meta = fs::symlink_metadata(&anchored)?;
             // uv creates this empty coordination file with mode 0666. The
             // transaction already holds its exclusive flock.
-            let uv_lock = inv.is_some()
+            let uv_lock = inv.is_some_and(|i| i.uses_uv_lock)
                 && path == Path::new(".lock")
                 && meta.is_file()
                 && meta.len() == 0
@@ -283,20 +283,28 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
     {
         return Err(refuse("environment identity or mount changed"));
     }
+    venv::idle(project)?;
     let _locks = if cargo {
         if cargo_cache::kind(root, &item.path) != Some(item.kind) {
             return Err(refuse("Cargo cache markers changed"));
         }
         cargo_cache::lock_profile(&parent)?
     } else {
-        let lock = files::open_regular(&env.directory()?, Path::new(".lock"), false)?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(refuse("uv lock is busy"));
+        match files::open_regular(&env.directory()?, Path::new(".lock"), false) {
+            Ok(lock) => {
+                if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                    return Err(refuse("environment lock is busy"));
+                }
+                vec![lock]
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
         }
-        vec![lock]
     };
-    venv::idle(project)?;
     let inventory = (!cargo).then(|| Inventory::load(root, item)).transpose()?;
+    if inventory.as_ref().is_some_and(|i| i.uses_uv_lock) && _locks.is_empty() {
+        return Err(refuse("missing uv environment lock"));
+    }
     let manifest = snapshot(&env, inventory.as_ref(), item.kind)?;
     // Keep recovery outside the Cargo target so cargo clean cannot erase it.
     let store = if cargo {

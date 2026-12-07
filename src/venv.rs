@@ -31,6 +31,10 @@ pub fn scope(path: &Path) -> bool {
         )
     }) || project.starts_with("/tmp")
         || project.starts_with("/var/tmp")
+        || ((project.starts_with("/mnt") || project.starts_with("/media"))
+            && project
+                .components()
+                .any(|c| matches!(c.as_os_str().to_str(), Some("tmp" | "venvs" | "playground"))))
 }
 pub fn candidate(item: &Item) -> bool {
     if item.kind != "Python environment" || item.blocks == 0 || item.days == 0 {
@@ -205,6 +209,7 @@ pub struct Inventory {
     pub expected: BTreeMap<PathBuf, Option<Vec<u8>>>,
     site: PathBuf,
     editable_sources: Vec<(PathBuf, fs::Metadata)>,
+    pub uses_uv_lock: bool,
 }
 impl Inventory {
     pub fn verify_sources(&self) -> io::Result<()> {
@@ -237,7 +242,12 @@ impl Inventory {
         let base = field("home")
             .map(PathBuf::from)
             .ok_or_else(|| refuse("interpreter home missing"))?;
-        if field("uv").is_none()
+        let uses_uv_lock = field("uv").is_some();
+        let stdlib = field("command").is_some_and(|s| s.contains(" -m venv "))
+            && field("executable")
+                .and_then(|s| fs::canonicalize(s).ok())
+                .is_some_and(|p| fs::canonicalize(&interpreter).is_ok_and(|i| i == p));
+        if !(uses_uv_lock || stdlib)
             || field("include-system-site-packages") != Some("false")
             || !base.is_absolute()
             || !fs::canonicalize(&interpreter)?.starts_with(fs::canonicalize(base)?)
@@ -259,7 +269,7 @@ impl Inventory {
             }
             Err(e)
                 if e.kind() == io::ErrorKind::NotFound
-                    && (project.starts_with("/tmp") || project.starts_with("/var/tmp"))
+                    && scope(&item.path)
                     && !project.join("pyproject.toml").try_exists()? =>
             {
                 None
@@ -388,6 +398,7 @@ impl Inventory {
             expected,
             site: site_rel.into(),
             editable_sources,
+            uses_uv_lock,
         })
     }
     pub fn generated(&self, p: &Path) -> bool {
@@ -426,6 +437,7 @@ impl Inventory {
                     | "bin/activate.fish"
                     | "bin/activate.nu"
                     | "bin/activate.ps1"
+                    | "bin/Activate.ps1"
                     | "bin/activate_this.py"
                     | "bin/deactivate.bat"
                     | "bin/pydoc.bat"

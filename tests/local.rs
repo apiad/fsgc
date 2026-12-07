@@ -375,3 +375,27 @@ fn editable_package_requires_retained_project_identity_and_preserves_source() {
         "local-only work"
     );
 }
+
+#[test]
+fn stdlib_environment_requires_its_local_base_interpreter() {
+    let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let project = environment(tmp.path(), "stdlib", 15, 2 << 20);
+    let env = project.join(".venv");
+    fs::remove_file(env.join(".lock")).unwrap();
+    let base = tmp.path().join("interpreter/bin");
+    for (name, expected) in [("absent", false), ("python", true)] {
+        let cfg = format!(
+            "home = {}\ninclude-system-site-packages = false\nexecutable = {}\ncommand = {} -m venv {}\n",
+            base.display(),
+            base.join(name).display(),
+            base.join("python").display(),
+            env.display()
+        );
+        fs::write(env.join("pyvenv.cfg"), cfg).unwrap();
+        age_tree(&project, 15);
+        let output = auto_env(tmp.path(), &project);
+        assert_eq!(output.contains("Removed"), expected, "{output}");
+        assert_eq!(env.exists(), !expected, "{output}");
+    }
+}
