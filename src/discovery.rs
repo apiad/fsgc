@@ -1,0 +1,199 @@
+use crate::files::{self, Entries, Root};
+use std::collections::VecDeque;
+use std::fs::{self, Metadata};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct Item {
+    pub path: PathBuf,
+    pub kind: &'static str,
+    pub blocks: u64,
+    pub days: u64,
+    pub keeper: Option<PathBuf>,
+    pub meta: Metadata,
+}
+impl Item {
+    pub fn score(&self) -> u128 {
+        u128::from(self.blocks)
+            * u128::from(1 + self.days.min(180))
+            * if self.keeper.is_some() { 4 } else { 1 }
+    }
+}
+pub fn pinned(path: &Path) -> bool {
+    path.ancestors()
+        .any(|dir| match fs::symlink_metadata(dir.join(".fsgc-pin")) {
+            Ok(_) => true,
+            Err(e) => !matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ),
+        })
+}
+pub fn allocated(meta: &Metadata) -> u64 {
+    if meta.is_file() && meta.nlink() == 1 {
+        meta.blocks().saturating_mul(512)
+    } else {
+        0
+    }
+}
+fn original(name: &str) -> Option<String> {
+    let (prefix, tail) = name.rsplit_once(" (")?;
+    let (number, suffix) = tail.split_once(')')?;
+    if prefix.is_empty()
+        || prefix == "."
+        || prefix == ".."
+        || !number.parse::<u32>().is_ok_and(|n| n > 0)
+        || !(suffix.is_empty() || suffix.starts_with('.'))
+    {
+        return None;
+    }
+    Some(format!("{prefix}{suffix}"))
+}
+fn family(path: &Path, root: &Root) -> Option<&'static str> {
+    if path.ends_with(".venv") && root.entry(&path.join("pyvenv.cfg")).is_ok() {
+        Some("Python environment")
+    } else if path.ends_with("node_modules")
+        && root.entry(&path.parent()?.join("package.json")).is_ok()
+    {
+        Some("Node dependencies")
+    } else if path.ends_with(".cache/uv") || path.ends_with(".npm/_cacache") {
+        Some("Package cache")
+    } else if path.ends_with("target") && root.entry(&path.parent()?.join("Cargo.toml")).is_ok() {
+        Some("Rust build")
+    } else {
+        None
+    }
+}
+
+pub enum Event<'a> {
+    Visit(&'a Path),
+    Found(&'a Path, &'static str),
+    Batch(Vec<Item>),
+    Recovery(PathBuf),
+}
+fn entries(
+    root: &Root,
+    path: &Path,
+    skipped: &mut usize,
+    mut handle: impl FnMut(PathBuf, Metadata),
+) -> io::Result<()> {
+    let dir = root.entry(path)?;
+    let mut list = Entries::open(&dir)?;
+    while let Some(name) = list.next()? {
+        match files::open_entry(&dir, Path::new(&name)).and_then(|f| f.metadata()) {
+            Ok(meta) => handle(path.join(name), meta),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EXDEV | libc::ELOOP)) => (),
+            Err(_) => *skipped += 1,
+        }
+    }
+    Ok(())
+}
+pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io::Result<usize> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+    let mut queue = VecDeque::from([root.path.clone()]);
+    let mut measures = VecDeque::new();
+    let mut skipped = 0;
+    while let Some(dir) = queue.pop_front() {
+        emit(Event::Visit(&dir))?;
+        let mut batch = Vec::new();
+        let mut found = Vec::new();
+        let mut recovery = Vec::new();
+        if pinned(&dir) {
+            continue;
+        }
+        let result = entries(root, &dir, &mut skipped, |path, meta| {
+            let age = meta.mtime().max(meta.atime());
+            let days = if age > 0 {
+                now.saturating_sub(age as u64) / 86400
+            } else {
+                0
+            };
+            if files::recovery_name(files::name(&path).as_os_str()) {
+                if meta.is_dir() {
+                    recovery.push(path);
+                }
+            } else if meta.is_dir() {
+                if path.ends_with(".git") {
+                    return;
+                }
+                if let Some(kind) = family(&path, root) {
+                    found.push((path.clone(), kind));
+                    measures.push_back(Item {
+                        path,
+                        meta,
+                        kind,
+                        days,
+                        blocks: 0,
+                        keeper: None,
+                    });
+                } else if path.ends_with("Downloads") || path.ends_with(".cache") {
+                    queue.push_front(path);
+                } else {
+                    queue.push_back(path);
+                }
+            } else if dir.ends_with("Downloads") && meta.is_file() && meta.len() >= (1 << 20) {
+                let keeper = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(original)
+                    .filter(|s| original(s).is_none())
+                    .map(|n| dir.join(n))
+                    .filter(|p| {
+                        root.entry(p).and_then(|f| f.metadata()).is_ok_and(|m| {
+                            m.is_file() && m.len() == meta.len() && !files::same_inode(&m, &meta)
+                        })
+                    });
+                batch.push(Item {
+                    blocks: allocated(&meta),
+                    path,
+                    meta,
+                    days,
+                    keeper,
+                    kind: "Download",
+                });
+            }
+        });
+        if result.is_err() {
+            skipped += 1;
+        }
+        for path in recovery {
+            emit(Event::Recovery(path))?;
+        }
+        for (path, kind) in found {
+            emit(Event::Found(&path, kind))?;
+        }
+        batch.sort_by_key(|i| std::cmp::Reverse(i.score()));
+        if !batch.is_empty() && emit(Event::Batch(batch))? {
+            return Ok(skipped);
+        }
+    }
+    for mut item in measures {
+        let mut pending = vec![item.path.clone()];
+        while let Some(path) = pending.pop() {
+            emit(Event::Visit(&path))?;
+            if pinned(&path) {
+                continue;
+            }
+            if entries(root, &path, &mut skipped, |p, m| {
+                if m.is_dir() && !files::recovery_name(files::name(&p).as_os_str()) {
+                    pending.push(p);
+                } else {
+                    item.blocks = item.blocks.saturating_add(allocated(&m));
+                }
+            })
+            .is_err()
+            {
+                skipped += 1;
+            }
+        }
+        if emit(Event::Batch(vec![item]))? {
+            break;
+        }
+    }
+    Ok(skipped)
+}

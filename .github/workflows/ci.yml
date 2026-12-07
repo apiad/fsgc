@@ -1,68 +1,10 @@
 name: CI
-
-on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
-  release:
-    types: [published]
-
+on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
-  test:
+  native:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-          cache-dependency-glob: "uv.lock"
-      - name: Set up Python
-        run: uv python install 3.13
-      - name: Run tests
-        run: make test
-
-  rust:
-    if: github.event_name != 'release'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: make rust-check rust-test
-      - name: Install syscall tracing for interruption tests
-        run: command -v strace || sudo apt-get install -y strace
-      - name: Run installed final-review safety regressions
-        run: make rust-review-test
-      - name: Check installed streaming proof order
-        run: make rust-stream-test
-      - name: Test installed pressure executor on a private volume
-        run: make rust-executor-test
-      - uses: astral-sh/setup-uv@v5
-      - name: Restore public artifacts with the installed release CLI
-        run: make rust-public-test
-      - name: Restore a GitHub worktree and verify deterministic journal crash recovery
-        env:
-          FSGC_GIT_CRASH_TEST: "1"
-        run: make rust-github-test
-      - name: Restore a Download from a protected copy with the installed release CLI
-        run: make rust-downloads-test
-
-  publish:
-    needs: test
-    if: github.event_name == 'release' && github.event.action == 'published'
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write  # Mandatory for trusted publishing
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-      - name: Set up Python
-        run: uv python install 3.13
-      - name: Build package
-        run: uv build
-      - name: Publish package
-        run: uv publish
+      - run: make check test build

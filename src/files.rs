@@ -43,20 +43,6 @@ fn open_at(dir: RawFd, path: &Path, flags: i32, resolve: u64) -> io::Result<File
     }
 }
 
-pub fn open_hints(path: &Path) -> io::Result<File> {
-    // Nonblocking open prevents a FIFO from stalling discovery.
-    let file = open_at(
-        libc::AT_FDCWD,
-        path,
-        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOATIME,
-        NO_SYMLINKS,
-    )?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("hints must be a regular file"));
-    }
-    Ok(file)
-}
-
 pub struct Root {
     pub path: PathBuf,
     file: File,
@@ -141,7 +127,6 @@ impl Root {
         }
         Ok(crate::executor::Space {
             available: stat.f_bavail,
-            total: stat.f_blocks,
             unit: stat.f_frsize,
         })
     }
@@ -217,21 +202,6 @@ pub fn mount_id(file: &File) -> io::Result<u64> {
     Ok(stat.stx_mnt_id)
 }
 
-pub fn lock_recovery_directory(dir: &File) -> io::Result<File> {
-    let file = open_at(
-        dir.as_raw_fd(),
-        Path::new("."),
-        libc::O_RDONLY | libc::O_DIRECTORY,
-        NO_XDEV | NO_SYMLINKS | BENEATH,
-    )?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } < 0 {
-        return Err(io::Error::other(
-            "recovery directory is locked for maintenance or locking is unavailable",
-        ));
-    }
-    Ok(file)
-}
-
 pub fn plain_inode_flags(file: &File) -> bool {
     const EXTENTS: libc::c_int = 0x0008_0000;
     const HAS_ATTR: u32 = 0x8000_0000;
@@ -278,15 +248,6 @@ pub fn open_entry(dir: &File, name: &Path) -> io::Result<File> {
     )
 }
 
-pub fn open_leaf(dir: &File, name: &Path) -> io::Result<File> {
-    open_at(
-        dir.as_raw_fd(),
-        name,
-        libc::O_PATH | libc::O_NOFOLLOW,
-        NO_XDEV | NO_SYMLINKS | BENEATH,
-    )
-}
-
 pub fn open_directory(dir: &File) -> io::Result<File> {
     open_at(
         dir.as_raw_fd(),
@@ -300,16 +261,13 @@ pub fn open_directory(dir: &File) -> io::Result<File> {
 pub struct Entries(*mut libc::DIR);
 
 impl Entries {
-    pub fn open(dir: &File, offset: libc::c_long) -> io::Result<Self> {
+    pub fn open(dir: &File) -> io::Result<Self> {
         let file = open_directory(dir)?;
         let stream = unsafe { libc::fdopendir(file.as_raw_fd()) };
         if stream.is_null() {
             return Err(io::Error::last_os_error());
         }
         std::mem::forget(file);
-        if offset != 0 {
-            unsafe { libc::seekdir(stream, offset) };
-        }
         Ok(Self(stream))
     }
 
@@ -333,15 +291,6 @@ impl Entries {
             }
         }
     }
-
-    pub fn offset(&self) -> io::Result<libc::c_long> {
-        let offset = unsafe { libc::telldir(self.0) };
-        if offset == -1 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(offset)
-        }
-    }
 }
 
 impl Drop for Entries {
@@ -360,24 +309,6 @@ pub fn open_regular(parent: &File, name: &Path, write: bool) -> io::Result<File>
     )?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
-    }
-    Ok(file)
-}
-
-pub fn download_lock(parent: &File, name: &Path) -> io::Result<File> {
-    let file = open_at(
-        parent.as_raw_fd(),
-        name,
-        libc::O_RDWR | libc::O_CREAT | libc::O_NONBLOCK,
-        NO_XDEV | NO_SYMLINKS | BENEATH,
-    )?;
-    let meta = file.metadata()?;
-    if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.uid() != unsafe { libc::geteuid() }
-        || unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0
-    {
-        return Err(io::Error::other("Hub download lock active or unavailable"));
     }
     Ok(file)
 }
@@ -444,18 +375,6 @@ impl<'a> Lease<'a> {
         Ok(Self { file, kind })
     }
 
-    pub fn allow_readers(&mut self) -> io::Result<()> {
-        if !self.intact()
-            || unsafe { libc::fcntl(self.file.as_raw_fd(), F_SETLEASE, libc::F_RDLCK) } < 0
-        {
-            return Err(io::Error::other(
-                "file activity changed during lease downgrade",
-            ));
-        }
-        self.kind = libc::F_RDLCK;
-        Ok(())
-    }
-
     pub fn intact(&self) -> bool {
         (unsafe { libc::fcntl(self.file.as_raw_fd(), F_GETLEASE) }) == self.kind
     }
@@ -485,8 +404,8 @@ fn rename(from: &File, old: &Path, to: &File, new: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub const QUARANTINE: &str = ".fsgc-quarantine-";
-pub const CLEANUP_RECIPE: &str = ".fsgc-cleanup-recipe-";
+pub const QUARANTINE: &str = ".fsgc-v1-quarantine-";
+pub const CLEANUP_RECIPE: &str = ".fsgc-v1-cleanup-recipe-";
 
 pub fn recovery_name(name: &std::ffi::OsStr) -> bool {
     name.as_bytes().starts_with(QUARANTINE.as_bytes())
@@ -543,7 +462,6 @@ struct Intent {
     directory: Identity,
     item: Identity,
     name: Vec<u8>,
-    git_registration: Option<(Vec<u8>, Identity)>,
     file_snapshot: Option<(u64, u64, u32, i64, i64)>,
     recipe: String,
 }
@@ -565,12 +483,7 @@ pub struct Quarantine<'a> {
 }
 
 impl<'a> Quarantine<'a> {
-    pub fn create(
-        parent: &'a File,
-        filename: &Path,
-        registration: Option<(&Path, &File)>,
-        recipe: &str,
-    ) -> io::Result<Self> {
+    pub fn create(parent: &'a File, filename: &Path, recipe: &str) -> io::Result<Self> {
         use std::io::Write;
         let parent_meta = parent.metadata()?;
         if parent_meta.uid() != unsafe { libc::geteuid() } || parent_meta.mode() & 0o022 != 0 {
@@ -580,11 +493,7 @@ impl<'a> Quarantine<'a> {
         }
         let entry = open_entry(parent, filename)?;
         let item = Identity::read(&entry)?;
-        let file_snapshot = if registration.is_none() {
-            Some(recovery_snapshot(&entry.metadata()?))
-        } else {
-            None
-        };
+        let file_snapshot = Some(recovery_snapshot(&entry.metadata()?));
         let parent_id = Identity::read(parent)?;
         if item.uid != unsafe { libc::geteuid() } {
             return Err(io::Error::other("eviction item is owned by another user"));
@@ -608,11 +517,6 @@ impl<'a> Quarantine<'a> {
             directory,
             item,
             name: filename.as_os_str().as_bytes().to_vec(),
-            git_registration: registration
-                .map(|(p, file)| {
-                    Ok::<_, io::Error>((p.as_os_str().as_bytes().to_vec(), Identity::read(file)?))
-                })
-                .transpose()?,
             file_snapshot,
             recipe: recipe.into(),
         };
@@ -735,7 +639,7 @@ fn quarantine_record(dir: &File) -> io::Result<(&'static str, File)> {
 }
 
 fn quarantine_contents(dir: &File, record: &str, allow_staged: bool) -> io::Result<()> {
-    let mut entries = Entries::open(dir, 0)?;
+    let mut entries = Entries::open(dir)?;
     while let Some(entry) = entries.next()? {
         if entry != record && (!allow_staged || entry != STAGED) {
             return Err(io::Error::other(
@@ -797,25 +701,7 @@ pub fn recover(root: &Root, path: &Path) -> io::Result<&'static str> {
         dir,
         name: self::name(path).as_os_str().to_owned(),
     };
-    if let Some((registration, registration_id)) = intent.git_registration {
-        let registration = PathBuf::from(OsString::from_vec(registration));
-        let registration = root.entry(&registration);
-        if !authorized
-            && original.as_ref().is_ok_and(matches_item)
-            && registration
-                .as_ref()
-                .is_ok_and(|entry| registration_id.matches(entry))
-            && missing(&staged)
-        {
-            status = "Git removal had no durable authorization";
-        } else if authorized && missing(&original) && missing(&registration) && missing(&staged) {
-            status = "Git checkout and registration absent";
-        } else {
-            return Err(io::Error::other(
-                "interrupted Git removal; inspect checkout and registration with the recorded recipe",
-            ));
-        }
-    } else if staged.as_ref().is_ok_and(matches_item) && missing(&original) {
+    if staged.as_ref().is_ok_and(matches_item) && missing(&original) {
         quarantine.restore(filename)?;
         status = "restored staged file";
     } else if missing(&staged) && original.as_ref().is_ok_and(matches_item) {
@@ -848,7 +734,7 @@ pub fn evict(
     if !unchanged()? || !same_snapshot(before, &fs::symlink_metadata(&original)?, true) {
         return Err(io::Error::other("item, activity, pin or location changed"));
     }
-    let quarantine = Quarantine::create(parent, filename, None, recipe).inspect_err(|error| {
+    let quarantine = Quarantine::create(parent, filename, recipe).inspect_err(|error| {
         if error.raw_os_error() == Some(libc::ENOSPC) {
             attempt.fatal.set(true);
         }
@@ -882,12 +768,11 @@ pub fn evict(
         if !ready()? {
             return Err(io::Error::other("item changed after staging"));
         }
-        attempt.begin(root, recipe)?;
+        attempt.begin(recipe)?;
         quarantine.authorize()?;
         if !ready()? {
             return Err(io::Error::other("item changed after staging"));
         }
-        attempt.remeasure(root)?;
         fs::remove_file(&staged)?;
         attempt.committed.set(true);
         Ok(())
