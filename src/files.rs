@@ -126,6 +126,7 @@ impl Root {
             return Err(io::Error::other("invalid filesystem capacity"));
         }
         Ok(crate::executor::Space {
+            blocks: stat.f_blocks,
             available: stat.f_bavail,
             unit: stat.f_frsize,
         })
@@ -249,12 +250,18 @@ pub fn open_entry(dir: &File, name: &Path) -> io::Result<File> {
 }
 
 pub fn open_directory(dir: &File) -> io::Result<File> {
-    open_at(
-        dir.as_raw_fd(),
-        Path::new("."),
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOATIME,
-        NO_XDEV | NO_SYMLINKS | BENEATH,
-    )
+    let open = |flags| {
+        open_at(
+            dir.as_raw_fd(),
+            Path::new("."),
+            libc::O_RDONLY | libc::O_DIRECTORY | flags,
+            NO_XDEV | NO_SYMLINKS | BENEATH,
+        )
+    };
+    match open(libc::O_NOATIME) {
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => open(0),
+        result => result,
+    }
 }
 
 // A directory cookie lets the scan release its descriptors while visiting deep children.

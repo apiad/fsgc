@@ -50,7 +50,7 @@ fn original(name: &str) -> Option<String> {
     Some(format!("{prefix}{suffix}"))
 }
 fn family(path: &Path, root: &Root) -> Option<&'static str> {
-    if path.ends_with(".venv") && root.entry(&path.join("pyvenv.cfg")).is_ok() {
+    if root.entry(&path.join("pyvenv.cfg")).is_ok() {
         Some("Python environment")
     } else if path.ends_with("node_modules")
         && root.entry(&path.parent()?.join("package.json")).is_ok()
@@ -58,7 +58,12 @@ fn family(path: &Path, root: &Root) -> Option<&'static str> {
         Some("Node dependencies")
     } else if path.ends_with(".cache/uv") || path.ends_with(".npm/_cacache") {
         Some("Package cache")
-    } else if path.ends_with("target") && root.entry(&path.parent()?.join("Cargo.toml")).is_ok() {
+    } else if let Some(kind) = crate::cargo_cache::kind(root, path) {
+        Some(kind)
+    } else if path.ends_with("target")
+        && root.entry(&path.parent()?.join("Cargo.toml")).is_ok()
+        && root.entry(&path.join("CACHEDIR.TAG")).is_err()
+    {
         Some("Rust build")
     } else {
         None
@@ -111,10 +116,10 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
             } else {
                 0
             };
-            if path
-                .file_name()
-                .is_some_and(|n| n.as_encoded_bytes().starts_with(b".fsgc-venv-"))
-            {
+            if path.file_name().is_some_and(|n| {
+                n.as_encoded_bytes().starts_with(b".fsgc-venv-")
+                    || n.as_encoded_bytes().starts_with(b".fsgc-cache-")
+            }) {
                 return;
             }
             if files::recovery_name(files::name(&path).as_os_str()) {
@@ -165,7 +170,12 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
                 });
             }
         });
-        if result.is_err() {
+        if let Err(e) = result {
+            if dir == root.path {
+                return Err(io::Error::other(format!(
+                    "cannot enumerate scan root {dir:?}: {e}"
+                )));
+            }
             skipped += 1;
         }
         for path in recovery {
@@ -201,7 +211,10 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
                 skipped += 1;
             }
         }
-        if item.kind == "Python environment" {
+        if matches!(
+            item.kind,
+            "Python environment" | crate::cargo_cache::DEPS | crate::cargo_cache::INCREMENTAL
+        ) {
             item.days = now.saturating_sub(latest.max(0) as u64) / 86400;
         }
         ranked.push(item);

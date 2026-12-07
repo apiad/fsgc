@@ -1,3 +1,4 @@
+mod cargo_cache;
 mod discovery;
 mod executor;
 mod files;
@@ -23,12 +24,36 @@ use std::{
 struct Args {
     #[arg(default_value = ".")]
     root: PathBuf,
-    /// Reclaim an additional amount, e.g. 10gb or 2GiB
+    /// Reclaim additional space, e.g. 10gb, 2GiB or 10% of filesystem capacity
     #[arg(long,value_name="SIZE",value_parser=parse_size)]
-    auto: Option<u64>,
+    auto: Option<Target>,
 }
-fn parse_size(s: &str) -> Result<u64, String> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target {
+    Bytes(u64),
+    Percent(u8),
+}
+impl Target {
+    fn bytes(self, capacity: u128) -> io::Result<u64> {
+        match self {
+            Self::Bytes(n) => Ok(n),
+            Self::Percent(p) => u64::try_from(
+                capacity / 100 * u128::from(p) + ((capacity % 100) * u128::from(p)).div_ceil(100),
+            )
+            .map_err(io::Error::other),
+        }
+    }
+}
+fn parse_size(s: &str) -> Result<Target, String> {
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    if &s[split..] == "%" {
+        return s[..split]
+            .parse::<u8>()
+            .ok()
+            .filter(|n| (1..=100).contains(n))
+            .map(Target::Percent)
+            .ok_or("expected a whole percentage from 1% to 100%".into());
+    }
     let scale: u64 = match s[split..].to_ascii_lowercase().as_str() {
         "" | "b" => 1,
         "kb" => 1000,
@@ -37,13 +62,14 @@ fn parse_size(s: &str) -> Result<u64, String> {
         "kib" => 1024,
         "mib" => 1 << 20,
         "gib" => 1 << 30,
-        _ => return Err("use B, KB, MB, GB, KiB, MiB or GiB".into()),
+        _ => return Err("use B, KB, MB, GB, KiB, MiB, GiB or %".into()),
     };
     s[..split]
         .parse::<u64>()
         .ok()
         .and_then(|v| v.checked_mul(scale))
         .filter(|n| *n > 0)
+        .map(Target::Bytes)
         .ok_or("expected a positive whole size".into())
 }
 fn size(n: u64) -> String {
@@ -55,7 +81,9 @@ fn size(n: u64) -> String {
     format!("{n} B")
 }
 fn allowed(i: &Item) -> bool {
-    venv::candidate(i) || (i.keeper.is_some() && i.days >= 30 && i.blocks > 0)
+    venv::candidate(i)
+        || cargo_cache::candidate(i)
+        || (i.keeper.is_some() && i.days >= 30 && i.blocks > 0)
 }
 fn clean(root: &Root, item: &Item, log: &File) -> io::Result<u64> {
     let before = root.space()?.bytes();
@@ -66,7 +94,7 @@ fn clean(root: &Root, item: &Item, log: &File) -> io::Result<u64> {
         fatal: Cell::new(false),
         committed: Cell::new(false),
     };
-    let outcome = if item.kind == "Python environment" {
+    let outcome = if item.kind == "Python environment" || cargo_cache::candidate(item) {
         println!(
             "Checking {:?} · {} days × {} · score {}",
             item.path,
@@ -106,6 +134,15 @@ fn run(args: Args) -> io::Result<()> {
     let interactive =
         args.auto.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
     let audit = args.auto.map(|_| root.lock_volume()).transpose()?;
+    let space = root.space()?;
+    let capacity = u128::from(space.blocks) * u128::from(space.unit);
+    let goal = args.auto.map(|t| t.bytes(capacity)).transpose()?;
+    if let Some(target) = goal {
+        println!(
+            "Scanning {:?} · capacity {capacity} bytes · additional target {target} bytes",
+            root.path
+        );
+    }
     files::ignore_lease_signal();
     let mut items = Vec::new();
     let mut visited = 0;
@@ -161,14 +198,24 @@ fn run(args: Args) -> io::Result<()> {
                 }
             }
             Event::Batch(batch) => {
-                if let (Some(goal), Some(log)) = (args.auto, &audit) {
+                if let (Some(goal), Some(log)) = (goal, &audit) {
                     for item in batch {
                         if allowed(&item) {
                             credited = credited.saturating_add(clean(&root, &item, log)?);
                         } else {
-                            println!("Review {:?} · {}", item.path, size(item.blocks));
+                            println!(
+                                "Review {:?} · {} · {} · {} days · {} allocated bytes",
+                                item.path,
+                                item.kind,
+                                size(item.blocks),
+                                item.days,
+                                item.blocks
+                            );
                         }
-                        if credited >= goal {
+                        if credited >= goal
+                            && root.space()?.bytes().saturating_sub(space.bytes())
+                                >= u128::from(goal)
+                        {
                             return Ok(true);
                         }
                     }
@@ -179,7 +226,12 @@ fn run(args: Args) -> io::Result<()> {
         }
         Ok(false)
     })?;
-    if let Some(goal) = args.auto {
+    if let Some(goal) = goal {
+        let net = root.space()?.bytes().saturating_sub(space.bytes());
+        credited = u64::try_from(u128::from(credited).min(net)).unwrap_or(u64::MAX);
+        println!(
+            "{visited} directories visited · {skipped} entries skipped · {credited} bytes credited"
+        );
         println!(
             "Requested {} · measured {} · remaining {} ({} bytes)",
             size(goal),
@@ -203,6 +255,8 @@ fn run(args: Args) -> io::Result<()> {
                 i.days,
                 if venv::candidate(i) {
                     "verify offline environment"
+                } else if cargo_cache::candidate(i) {
+                    "verify build cache and retain archive"
                 } else if allowed(i) {
                     "verify local copy"
                 } else {

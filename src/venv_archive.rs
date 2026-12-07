@@ -1,4 +1,5 @@
 use crate::{
+    cargo_cache,
     discovery::{Item, pinned},
     executor::Attempt,
     files::{self, Lease, Root},
@@ -40,7 +41,7 @@ fn digest(mut f: impl Read) -> io::Result<Vec<u8>> {
     io::copy(&mut f, &mut sha)?;
     Ok(sha.finalize().to_vec())
 }
-fn snapshot(env: &Root, inv: &Inventory) -> io::Result<Manifest> {
+fn snapshot(env: &Root, inv: Option<&Inventory>, kind: &str) -> io::Result<Manifest> {
     let mut manifest = Manifest::new();
     let mut pending = vec![PathBuf::new()];
     let mut shared = BTreeSet::new();
@@ -53,7 +54,8 @@ fn snapshot(env: &Root, inv: &Inventory) -> io::Result<Manifest> {
             let meta = fs::symlink_metadata(&anchored)?;
             // uv creates this empty coordination file with mode 0666. The
             // transaction already holds its exclusive flock.
-            let uv_lock = path == Path::new(".lock")
+            let uv_lock = inv.is_some()
+                && path == Path::new(".lock")
                 && meta.is_file()
                 && meta.len() == 0
                 && meta.nlink() == 1;
@@ -75,12 +77,18 @@ fn snapshot(env: &Root, inv: &Inventory) -> io::Result<Manifest> {
                 env.entry(&env.path.join(&path))?;
                 pending.push(path.clone());
             } else {
-                if !inv.generated(&path) {
+                if !inv.map_or_else(
+                    || cargo_cache::generated(kind, &path) && meta.is_file(),
+                    |i| i.generated(&path),
+                ) {
                     return Err(refuse(format!("outside package inventory: {path:?}")));
                 }
                 if meta.file_type().is_symlink() {
                     target = Some(fs::read_link(&anchored)?);
-                    if inv.expected.get(&path).is_some_and(Option::is_some) {
+                    if inv
+                        .and_then(|i| i.expected.get(&path))
+                        .is_some_and(Option::is_some)
+                    {
                         return Err(refuse(format!(
                             "package file replaced by symlink: {path:?}"
                         )));
@@ -95,8 +103,7 @@ fn snapshot(env: &Root, inv: &Inventory) -> io::Result<Manifest> {
                     }
                     let value = digest(&f)?;
                     if inv
-                        .expected
-                        .get(&path)
+                        .and_then(|i| i.expected.get(&path))
                         .and_then(Option::as_ref)
                         .is_some_and(|want| want != &value)
                     {
@@ -110,7 +117,7 @@ fn snapshot(env: &Root, inv: &Inventory) -> io::Result<Manifest> {
             manifest.insert(path, Member { meta, target, hash });
         }
     }
-    for p in inv.expected.keys() {
+    for p in inv.into_iter().flat_map(|i| i.expected.keys()) {
         if !manifest.contains_key(p) && p.extension() != Some(std::ffi::OsStr::new("pyc")) {
             return Err(refuse(format!("installed file is missing: {p:?}")));
         }
@@ -148,11 +155,11 @@ fn archive(env: &Root, manifest: &Manifest, out: &File, limit: u64) -> io::Resul
     top.set_metadata(&env.directory()?.metadata()?);
     top.set_size(0);
     top.set_cksum();
-    tar.append_data(&mut top, ".venv", io::empty())?;
+    tar.append_data(&mut top, files::name(&env.path), io::empty())?;
     for (p, member) in manifest {
         let mut header = tar::Header::new_gnu();
         header.set_metadata(&member.meta);
-        let path = Path::new(".venv").join(p);
+        let path = files::name(&env.path).join(p);
         if let Some(target) = &member.target {
             header.set_size(0);
             tar.append_link(&mut header, &path, target)?;
@@ -169,16 +176,16 @@ fn archive(env: &Root, manifest: &Manifest, out: &File, limit: u64) -> io::Resul
     }
     tar.into_inner()?.finish()?.file.sync_all()
 }
-fn verify_archive(path: &Path, manifest: &Manifest) -> io::Result<()> {
+fn verify_archive(path: &Path, top: &Path, manifest: &Manifest) -> io::Result<()> {
     let mut seen = BTreeSet::new();
     let mut archive = tar::Archive::new(GzDecoder::new(File::open(path)?));
     for e in archive.entries()? {
         let mut e = e?;
         let entry = e.path()?.into_owned();
-        if entry == Path::new(".venv") {
+        if entry == top {
             continue;
         }
-        let rel = entry.strip_prefix(".venv").map_err(io::Error::other)?;
+        let rel = entry.strip_prefix(top).map_err(io::Error::other)?;
         let m = manifest
             .get(rel)
             .ok_or_else(|| refuse("unexpected archive member"))?;
@@ -234,7 +241,8 @@ fn purge(stage: &Root, manifest: &Manifest) -> io::Result<()> {
 
 pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<PathBuf> {
     let project = item.path.parent().unwrap();
-    if !venv::candidate(item) || pinned(&item.path) {
+    let cargo = cargo_cache::candidate(item);
+    if !(venv::candidate(item) || cargo) || pinned(&item.path) {
         return Err(refuse("pinned or outside a disposable worktree"));
     }
     let parent = root.parent(&item.path)?;
@@ -248,20 +256,50 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
     {
         return Err(refuse("environment identity or mount changed"));
     }
-    let lock = files::open_regular(&env.directory()?, Path::new(".lock"), false)?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(refuse("uv lock is busy"));
-    }
+    let _locks = if cargo {
+        if cargo_cache::kind(root, &item.path) != Some(item.kind) {
+            return Err(refuse("Cargo cache markers changed"));
+        }
+        cargo_cache::lock_profile(&parent)?
+    } else {
+        let lock = files::open_regular(&env.directory()?, Path::new(".lock"), false)?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(refuse("uv lock is busy"));
+        }
+        vec![lock]
+    };
     venv::idle(project)?;
-    let inventory = Inventory::load(root, item)?;
-    let manifest = snapshot(&env, &inventory)?;
+    let inventory = (!cargo).then(|| Inventory::load(root, item)).transpose()?;
+    let manifest = snapshot(&env, inventory.as_ref(), item.kind)?;
+    // Keep recovery outside the Cargo target so cargo clean cannot erase it.
+    let store = if cargo {
+        project
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| refuse("missing cache parent"))?
+    } else {
+        project
+    };
+    let store_parent = root.entry(store)?;
+    let store_meta = store_parent.metadata()?;
+    if files::mount_id(&store_parent)? != files::mount_id(&parent)?
+        || ((store_meta.uid() != unsafe { libc::geteuid() } || store_meta.mode() & 0o022 != 0)
+            && !(store_meta.uid() == 0 && store_meta.mode() & libc::S_ISVTX != 0))
+    {
+        return Err(refuse("unprotected recovery parent"));
+    }
+    let filename = if cargo {
+        "cache.tar.gz"
+    } else {
+        "environment.tar.gz"
+    };
     let scratch = tempfile::Builder::new()
-        .prefix(".fsgc-venv-")
+        .prefix(if cargo { ".fsgc-cache-" } else { ".fsgc-venv-" })
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(files::fd_path(&parent))?;
+        .tempdir_in(files::fd_path(&store_parent))?;
     let name = files::name(scratch.path()).to_owned();
-    let dir = files::open_entry(&parent, &name)?;
-    let path = files::fd_path(&dir).join("environment.tar.gz");
+    let dir = files::open_entry(&store_parent, &name)?;
+    let path = files::fd_path(&dir).join(filename);
     let archive_file = File::create_new(&path)?;
     let free = u64::try_from(root.space()?.bytes()).unwrap_or(u64::MAX);
     let limit = free
@@ -271,10 +309,11 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
     if archive_file.metadata()?.blocks() * 512 >= item.blocks {
         return Err(refuse("archive consumes all reclaimable bytes"));
     }
-    verify_archive(&path, &manifest)?;
+    verify_archive(&path, files::name(&item.path), &manifest)?;
     archive_file.set_permissions(fs::Permissions::from_mode(0o400))?;
     archive_file.sync_all()?;
     files::sync_directory(&dir)?;
+    files::sync_directory(&store_parent)?;
     files::sync_directory(&parent)?;
     venv::idle(project)?;
     if pinned(&item.path)
@@ -283,22 +322,22 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
     {
         return Err(refuse("worktree changed before commit"));
     }
-    let recovery = project.join(&name).join("environment.tar.gz");
+    let recovery = store.join(&name).join(filename);
     attempt.begin(&format!("extract {recovery:?} into {project:?}"))?;
     // Keep the verified recovery copy across interruption from this point on.
     let _retained = scratch.keep();
-    files::rename(&parent, Path::new(".venv"), &dir, Path::new("staged"))?;
+    files::rename(&parent, files::name(&item.path), &dir, Path::new("staged"))?;
     attempt.fatal.set(true);
     files::sync_directory(&parent)?;
     files::sync_directory(&dir)?;
-    let staged = Root::open_no_symlinks(&project.join(&name).join("staged"))?;
+    let staged = Root::open_no_symlinks(&store.join(&name).join("staged"))?;
     if !files::same_inode(&item.meta, &staged.directory()?.metadata()?) {
         return Err(refuse("staged directory identity changed"));
     }
     let validate = || -> io::Result<()> {
         venv::idle(project)?;
-        let check = snapshot(&staged, &inventory)?;
-        if pinned(&project.join(".venv"))
+        let check = snapshot(&staged, inventory.as_ref(), item.kind)?;
+        if pinned(&item.path)
             || check.len() != manifest.len()
             || !manifest.iter().all(|(p, m)| {
                 check.get(p).is_some_and(|c| {
@@ -311,7 +350,7 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
         Ok(())
     };
     if let Err(e) = validate() {
-        files::rename(&dir, Path::new("staged"), &parent, Path::new(".venv"))?;
+        files::rename(&dir, Path::new("staged"), &parent, files::name(&item.path))?;
         files::sync_directory(&parent)?;
         attempt.fatal.set(false);
         return Err(e);

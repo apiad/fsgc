@@ -5,6 +5,28 @@ use std::{
     time::{Duration, SystemTime},
 };
 static VOLUME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[test]
+fn percentage_uses_filesystem_capacity_and_rejects_invalid_input() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let root = tempfile::tempdir().unwrap();
+    let p = CString::new(root.path().as_os_str().as_bytes()).unwrap();
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::statvfs(p.as_ptr(), &mut stat) }, 0);
+    let expected = (u128::from(stat.f_blocks) * u128::from(stat.f_frsize)).div_ceil(10);
+    let output = run(root.path(), &["--auto", "10%"]);
+    assert!(
+        output.contains(&format!("additional target {expected} bytes")),
+        "{output}"
+    );
+    for bad in ["0%", "101%", "0.5%", "-1%"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_fsgc"))
+            .args(["--auto", bad])
+            .arg(root.path())
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{bad}");
+    }
+}
 fn run(root: &Path, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_fsgc"))
         .args(args)
@@ -159,20 +181,19 @@ fn environment(base: &Path, name: &str, days: u64, size: usize) -> std::path::Pa
     let meta = b"Name: demo\nVersion: 1\n";
     fs::write(info.join("METADATA"), meta).unwrap();
     let bytes = vec![42u8; size];
+    let source = br#"{"url":"file:///offline/demo.whl","archive_info":{}}"#;
+    fs::write(info.join("direct_url.json"), source).unwrap();
     fs::write(site.join("demo.py"), &bytes).unwrap();
     let record = format!(
-        "demo.py,sha256={},{}\ndemo-1.dist-info/METADATA,sha256={},{}\ndemo-1.dist-info/RECORD,,\n",
+        "demo.py,sha256={},{}\ndemo-1.dist-info/METADATA,sha256={},{}\ndemo-1.dist-info/direct_url.json,sha256={},{}\ndemo-1.dist-info/RECORD,,\n",
         URL_SAFE_NO_PAD.encode(Sha256::digest(&bytes)),
         size,
         URL_SAFE_NO_PAD.encode(Sha256::digest(meta)),
-        meta.len()
+        meta.len(),
+        URL_SAFE_NO_PAD.encode(Sha256::digest(source)),
+        source.len()
     );
     fs::write(info.join("RECORD"), &record).unwrap();
-    let cached = base.join("cache/archive-v0/example");
-    fs::create_dir_all(cached.join("demo-1.dist-info")).unwrap();
-    fs::write(cached.join("demo-1.dist-info/RECORD"), record).unwrap();
-    fs::write(cached.join("demo-1.dist-info/METADATA"), meta).unwrap();
-    fs::write(cached.join("demo.py"), bytes).unwrap();
     age_tree(&project, days);
     project
 }
@@ -198,9 +219,10 @@ fn older_weighted_environment_is_removed_and_restorable() {
     let b = temp.path();
     let old = environment(b, "old", 40, 2 << 20);
     let recent = environment(b, "new", 3, 3 << 20);
+    fs::rename(old.join(".venv"), old.join("env25")).unwrap();
     let out = auto_env(b, &b.join("worktrees"));
     assert!(
-        !old.join(".venv").exists() && recent.join(".venv").exists(),
+        !old.join("env25").exists() && recent.join(".venv").exists(),
         "{out}"
     );
     let recovery = fs::read_dir(&old)
@@ -219,15 +241,15 @@ fn older_weighted_environment_is_removed_and_restorable() {
         fs::read(
             restore
                 .path()
-                .join(".venv/lib/python3.13/site-packages/demo.py")
+                .join("env25/lib/python3.13/site-packages/demo.py")
         )
         .unwrap(),
         vec![42u8; 2 << 20]
     );
-    assert!(restore.path().join(".venv/bin/python").is_symlink());
+    assert!(restore.path().join("env25/bin/python").is_symlink());
 }
 #[test]
-fn modified_unknown_busy_and_uncached_environments_survive() {
+fn modified_unknown_and_busy_environments_survive() {
     let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let b = temp.path();
@@ -254,12 +276,44 @@ fn modified_unknown_busy_and_uncached_environments_survive() {
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(out.contains("references the worktree"), "{out}");
-    fs::rename(
-        b.join("cache/archive-v0/example/demo-1.dist-info"),
-        b.join("absent"),
-    )
-    .unwrap();
-    let out = auto_env(b, &project);
-    assert!(out.contains("missing cached package"), "{out}");
     assert!(payload.exists());
+}
+
+#[test]
+fn cargo_cache_keeps_unknown_files_and_restores_a_verified_build_artifact() {
+    let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("detached-build");
+    let profile = target.join("debug");
+    let deps = profile.join("deps");
+    fs::create_dir_all(&deps).unwrap();
+    fs::create_dir(profile.join(".fingerprint")).unwrap();
+    fs::write(profile.join(".cargo-lock"), b"").unwrap();
+    fs::write(target.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n").unwrap();
+    let artifact = "libdemo-0123456789abcdef.rlib";
+    let bytes = vec![1; 2 << 20];
+    fs::write(deps.join(artifact), &bytes).unwrap();
+    fs::write(deps.join("experiment.notes"), b"retain").unwrap();
+    age_tree(&target, 10);
+    let output = run(tmp.path(), &["--auto", "1b"]);
+    assert!(
+        deps.join("experiment.notes").exists() && output.contains("outside package inventory"),
+        "{output}"
+    );
+    fs::remove_file(deps.join("experiment.notes")).unwrap();
+    age_tree(&target, 10);
+    let output = run(tmp.path(), &["--auto", "1b"]);
+    assert!(!deps.exists() && output.contains("Removed"), "{output}");
+    let archive = fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("cache.tar.gz"))
+        .find(|p| p.is_file())
+        .unwrap();
+    tar::Archive::new(flate2::read::GzDecoder::new(
+        fs::File::open(archive).unwrap(),
+    ))
+    .unpack(&profile)
+    .unwrap();
+    assert_eq!(fs::read(deps.join(artifact)).unwrap(), bytes);
 }

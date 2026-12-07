@@ -29,10 +29,25 @@ pub fn scope(path: &Path) -> bool {
             c.as_os_str().to_str(),
             Some(".playground" | ".worktrees" | "worktrees")
         )
-    }) || (project.starts_with("/tmp") && project.join(".git").is_dir())
+    }) || project.starts_with("/tmp")
+        || project.starts_with("/var/tmp")
 }
 pub fn candidate(item: &Item) -> bool {
-    item.kind == "Python environment" && scope(&item.path) && item.blocks > 0 && item.days > 0
+    if item.kind != "Python environment" || item.blocks == 0 || item.days == 0 {
+        return false;
+    }
+    if scope(&item.path) {
+        return true;
+    }
+    let Some(project) = item.path.parent() else {
+        return false;
+    };
+    item.days >= 7
+        && item.path.ends_with(".venv")
+        && home().is_ok_and(|h| project.starts_with(h))
+        && project.join("pyproject.toml").is_file()
+        && project.join("uv.lock").is_file()
+        && project.ancestors().any(|d| d.join(".git").is_dir())
 }
 pub fn project_time(env: &Path) -> i64 {
     let dir = env.parent().unwrap();
@@ -153,77 +168,23 @@ struct Package {
 fn normalized(name: &str) -> String {
     name.to_ascii_lowercase().replace(['-', '.'], "_")
 }
-fn cache_index() -> io::Result<BTreeMap<String, Vec<PathBuf>>> {
-    let cache = env::var_os("UV_CACHE_DIR").map(PathBuf::from).unwrap_or(
-        env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or(home()?.join(".cache"))
-            .join("uv"),
-    );
-    let mut index = BTreeMap::<String, Vec<PathBuf>>::new();
-    for dir in
-        fs::read_dir(&cache).map_err(|_| refuse(format!("uv cache unavailable: {cache:?}")))?
-    {
-        let dir = dir?;
-        if !dir.file_name().as_encoded_bytes().starts_with(b"archive-v") {
-            continue;
-        }
-        for archive in fs::read_dir(dir.path())? {
-            for member in fs::read_dir(archive?.path())? {
-                let member = member?;
-                if member
-                    .file_name()
-                    .as_encoded_bytes()
-                    .ends_with(b".dist-info")
-                    && member.path().join("RECORD").is_file()
-                {
-                    index
-                        .entry(member.file_name().to_string_lossy().into_owned())
-                        .or_default()
-                        .push(member.path());
-                }
-            }
-        }
-    }
-    Ok(index)
-}
-fn cached_payload(info: &Path) -> bool {
-    let Some(base) = info.parent() else {
+fn packaged_source(text: &str) -> bool {
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(text) else {
         return false;
     };
-    let Ok(f) = fs::File::open(info.join("RECORD")) else {
-        return false;
-    };
-    if !info.join("METADATA").is_file() {
+    if data.get("dir_info").is_some() || !data["url"].is_string() {
         return false;
     }
-    let mut count = 0;
-    for row in csv::ReaderBuilder::new()
-        .has_headers(false)
-        .from_reader(f)
-        .records()
-    {
-        let Ok(row) = row else {
-            return false;
-        };
-        if row.len() != 3
-            || row[0].is_empty()
-            || Path::new(&row[0])
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_)))
-        {
-            return false;
+    match (data.get("archive_info"), data.get("vcs_info")) {
+        (Some(a), None) => a.is_object(),
+        (None, Some(v)) => {
+            v["vcs"] == "git"
+                && v["commit_id"].as_str().is_some_and(|id| {
+                    matches!(id.len(), 40 | 64) && id.bytes().all(|c| c.is_ascii_hexdigit())
+                })
         }
-        let Ok(meta) = fs::symlink_metadata(base.join(&row[0])) else {
-            return false;
-        };
-        if !meta.is_file() || (!row[2].is_empty() && row[2].parse::<u64>().ok() != Some(meta.len()))
-        {
-            return false;
-        }
-        count += 1;
+        _ => false,
     }
-    count > 0
 }
 fn record_path(site: &Path, name: &str) -> io::Result<PathBuf> {
     let mut out = site.to_owned();
@@ -270,15 +231,25 @@ impl Inventory {
                 "unsupported environment or missing local interpreter",
             ));
         }
-        read(&project.join("pyproject.toml"), 4 << 20)?;
-        let lock: Lock =
-            toml::from_str(&read(&project.join("uv.lock"), 32 << 20)?).map_err(io::Error::other)?;
-        let packages: BTreeSet<_> = lock
-            .package
-            .into_iter()
-            .filter_map(|p| Some((normalized(&p.name), p.version?)))
-            .collect();
-        let cached = cache_index()?;
+        let packages = match read(&project.join("uv.lock"), 32 << 20) {
+            Ok(text) => {
+                let lock: Lock = toml::from_str(&text).map_err(io::Error::other)?;
+                Some(
+                    lock.package
+                        .into_iter()
+                        .filter_map(|p| Some((normalized(&p.name), p.version?)))
+                        .collect::<BTreeSet<_>>(),
+                )
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && (project.starts_with("/tmp") || project.starts_with("/var/tmp"))
+                    && !project.join("pyproject.toml").try_exists()? =>
+            {
+                None
+            }
+            Err(e) => return Err(e),
+        };
         let mut sites = Vec::new();
         for entry in fs::read_dir(item.path.join("lib"))? {
             let p = entry?.path().join("site-packages");
@@ -298,10 +269,12 @@ impl Inventory {
             if dir.extension() != Some(OsStr::new("dist-info")) {
                 continue;
             }
-            if dir.join("direct_url.json").exists() {
-                return Err(refuse(format!(
-                    "local or editable source requires review: {dir:?}"
-                )));
+            match read(&dir.join("direct_url.json"), 256 << 10) {
+                Ok(text) if !packaged_source(&text) => {
+                    return Err(refuse(format!("editable or unrecognized source: {dir:?}")));
+                }
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => (),
             }
             let meta = read(&dir.join("METADATA"), 4 << 20)?;
             let name = meta
@@ -312,14 +285,13 @@ impl Inventory {
                 .lines()
                 .find_map(|l| l.strip_prefix("Version: "))
                 .unwrap_or("");
-            if !packages.contains(&(normalized(name), version.into())) {
-                return Err(refuse(format!("outside project lock: {name} {version}")));
-            }
-            if !cached
-                .get(dir.file_name().unwrap().to_string_lossy().as_ref())
-                .is_some_and(|archives| archives.iter().any(|p| cached_payload(p)))
+            if name.is_empty()
+                || version.is_empty()
+                || packages
+                    .as_ref()
+                    .is_some_and(|p| !p.contains(&(normalized(name), version.into())))
             {
-                return Err(refuse(format!("missing cached package: {name} {version}")));
+                return Err(refuse(format!("outside project lock: {name} {version}")));
             }
             let record = read(&dir.join("RECORD"), 16 << 20)?;
             for row in csv::ReaderBuilder::new()

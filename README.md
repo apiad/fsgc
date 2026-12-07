@@ -7,12 +7,16 @@ build and acceptance tests are native Rust. The current milestone is 1.0 alpha.
 cargo install --locked --path .
 fsgc
 fsgc --auto 10gb ~/Downloads
+fsgc --auto 10% /mnt/data
 ```
 
 With a terminal, follow directory exploration and choose a numbered candidate.
 Press Enter to keep everything. Redirect output for a read-only text report.
 Auto accepts a positive integer in B, KB, MB, GB, KiB, MiB or GiB and attempts
-to reclaim that many additional bytes. The summary includes the shortfall.
+to reclaim that many additional bytes. A whole percentage from 1% to 100%
+uses the total capacity of the scanned filesystem, rounded up to a byte.
+The summary caps credited removals at the observed increase in available
+space since the run began and reports any shortfall.
 
 The alpha measures dependency blocks and can remove a stale, independent
 numbered duplicate in Downloads when a native byte comparison confirms the
@@ -23,10 +27,17 @@ allocated file bytes. A scan does not reset this age. Downloads are still
 processed as they are discovered. See the [1.0 product
 specification](docs/v1.html) for the complete eligibility rules and roadmap.
 
-An eligible environment must be at least one day old. fsgc checks process
-references, service definitions, the uv lock, the base interpreter, cached
-packages and installed RECORD hashes. An unknown file, editable install,
-missing package or restricted process view keeps the environment in place.
+Scratch and linked-worktree environments must be at least one day old.
+An owner's home Git checkout with a locked project and a conventional
+`.venv` becomes eligible after seven days. fsgc checks process references,
+service definitions, the local base interpreter and installed RECORD hashes.
+It checks installed versions against the project lock. Standalone environments
+under system temporary directories can qualify through their installed inventory
+and verified recovery archive. The archive contains the installed files, so
+restoration works when the original wheel cache is empty. Fixed Git commits
+and archive installs are recognized from local package metadata. Directory
+installs, unknown files, local changes and restricted process visibility
+keep the environment in place.
 On hosts that restrict access to procfs, the operator can grant the scanner
 process-inspection permissions for the duration of a run.
 
@@ -45,6 +56,13 @@ tar -xzf .fsgc-venv-EXAMPLE/environment.tar.gz
 If cleanup is interrupted after staging, preserve the archive and inspect the
 adjacent `staged` directory for any changes before restoring. Automatic
 scans skip these recovery directories.
+
+fsgc recognizes Cargo's signed cache-directory tag, profile lock and fingerprint
+directory, including detached target directories. It can compact inactive
+`deps` and `incremental` directories after checking Cargo's profile locks and
+the artifact names. Unrecognized files keep the directory in place. The
+printed `cache.tar.gz` lives outside the target directory and can be extracted
+into the original build profile.
 
 Run `make check test build` to validate the CLI. Deletion requires Linux
 openat2, file leases, birth timestamps, same-volume atomic rename and an
