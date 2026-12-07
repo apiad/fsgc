@@ -137,6 +137,7 @@ fn environment(base: &Path, name: &str, days: u64, size: usize) -> std::path::Pa
     fs::create_dir(env.join("bin")).unwrap();
     symlink(base_bin.join("python"), env.join("bin/python")).unwrap();
     fs::write(env.join(".lock"), "").unwrap();
+    fs::set_permissions(env.join(".lock"), fs::Permissions::from_mode(0o666)).unwrap();
     fs::write(
         env.join("pyvenv.cfg"),
         format!(

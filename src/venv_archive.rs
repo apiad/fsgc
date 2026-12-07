@@ -51,11 +51,17 @@ fn snapshot(env: &Root, inv: &Inventory) -> io::Result<Manifest> {
             let path = rel.join(&name);
             let anchored = files::fd_path(&dir).join(&name);
             let meta = fs::symlink_metadata(&anchored)?;
+            // uv creates this empty coordination file with mode 0666. The
+            // transaction already holds its exclusive flock.
+            let uv_lock = path == Path::new(".lock")
+                && meta.is_file()
+                && meta.len() == 0
+                && meta.nlink() == 1;
             if name == ".fsgc-pin"
                 || meta.uid() != unsafe { libc::geteuid() }
                 || meta.gid() != unsafe { libc::getegid() }
                 || meta.mode() & 0o7000 != 0
-                || (!meta.file_type().is_symlink() && meta.mode() & 0o002 != 0)
+                || (!uv_lock && !meta.file_type().is_symlink() && meta.mode() & 0o002 != 0)
             {
                 return Err(refuse(format!("protected or unsupported entry: {path:?}")));
             }
