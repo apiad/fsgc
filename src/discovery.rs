@@ -63,8 +63,6 @@ fn family(path: &Path, root: &Root) -> Option<&'static str> {
         && root.entry(&path.parent()?.join("package.json")).is_ok()
     {
         Some("Node dependencies")
-    } else if crate::uv_cache::kind(root, path) {
-        Some(crate::uv_cache::KIND)
     } else if let Some(kind) = crate::metadata_cache::kind(root, path) {
         Some(kind)
     } else if path.ends_with(".npm/_cacache") {
@@ -156,7 +154,8 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
                 0
             };
             if path.file_name().is_some_and(|n| {
-                n.as_encoded_bytes().starts_with(b".fsgc-venv-")
+                n.as_encoded_bytes().starts_with(b".fsgc-stage-")
+                    || n.as_encoded_bytes().starts_with(b".fsgc-venv-")
                     || n.as_encoded_bytes().starts_with(b".fsgc-cache-")
             }) {
                 return;
@@ -166,7 +165,16 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
                     recovery.push(path);
                 }
             } else if meta.is_dir() {
-                if path.ends_with(".git")
+                if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    ["archive-v", "wheels-v", "sdists-v", "git-v"]
+                        .iter()
+                        .any(|prefix| {
+                            n.strip_prefix(prefix).is_some_and(|v| {
+                                !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())
+                            })
+                        })
+                }) && dir.join("CACHEDIR.TAG").is_file()
+                    || path.ends_with(".git")
                     || path.ends_with("overlay2")
                     || path.ends_with("io.containerd.snapshotter.v1.overlayfs")
                 {
@@ -231,12 +239,7 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
     let mut ranked = Vec::new();
     for mut item in measures {
         let mut linked = std::collections::HashMap::<(u64, u64), (u64, u64, u64)>::new();
-        // Removing a registry bucket changes the store directory mtime. The
-        // remaining cache entries and project markers supply its activity evidence.
-        let mut latest = crate::venv::project_time(&item.path);
-        if item.kind != crate::uv_cache::KIND {
-            latest = latest.max(item.meta.mtime());
-        }
+        let mut latest = crate::venv::project_time(&item.path).max(item.meta.mtime());
         let mut pending = vec![item.path.clone()];
         while let Some(path) = pending.pop() {
             emit(Event::Visit(&path))?;
@@ -274,7 +277,6 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
                 | crate::cargo_cache::INCREMENTAL
                 | crate::metadata_cache::UV
                 | crate::metadata_cache::MYPY
-                | crate::uv_cache::KIND
         ) {
             item.days = now.saturating_sub(latest.max(0) as u64) / 86400;
         }

@@ -27,83 +27,36 @@ allocated file bytes. A scan does not reset this age. Downloads are still
 processed as they are discovered. See the [1.0 product
 specification](docs/v1.html) for the complete eligibility rules and roadmap.
 
-Scratch and linked-worktree environments must be at least one day old.
-An owned Git checkout under the home directory or a mounted data volume with a locked project and a conventional
-`.venv` becomes eligible after seven days. fsgc checks process references,
-service definitions, the local base interpreter and installed RECORD hashes.
-It checks installed versions against the project lock. Standard-library environments must identify their local interpreter in pyvenv.cfg. uv environments must have an available uv lock. Standalone environments
-in recognized scratch directories can qualify through their installed inventory
-and verified recovery archive. The archive contains the installed files, so
-restoration works when the original wheel cache is empty. Fixed Git commits
-and archive installs are recognized from local package metadata. Editable installs qualify when their local source directory stays inside the project, outside the environment, and its project name matches the distribution. Unknown files, local changes and restricted process visibility
-keep the environment in place.
-On hosts that restrict access to procfs, the operator can grant the scanner
-process-inspection permissions for the duration of a run.
+## Direct cleanup
 
-Before removing an environment, fsgc creates a private recovery directory
-next to it, writes a compressed archive and reads it back to verify file
-contents, modes and symlink targets. Archive writes are capped by the
-expected savings and leave a 32 MiB reserve against free space measured at
-the start of archiving. The target counts the observed net gain. The removal
-line prints the retained archive path. With the original project directory
-as your working directory and its `.venv` path vacant, restore offline:
+Run fsgc as the owner of the files. It checks accessible process references,
+service definitions, filesystem locks and pins. A visible process using the
+candidate keeps it in place. Inaccessible process details are skipped.
 
-```bash
-tar -xpzf .fsgc-venv-EXAMPLE/environment.tar.gz
-```
+Cargo dependency and incremental artifacts, mypy results and uv registry
+metadata can be discarded directly after checking their producer markers,
+age, locks and inventory. Unknown entries protect the candidate. Wheel and
+source stores stay available. Earlier fsgc recovery directories are excluded.
 
-If cleanup is interrupted after staging, preserve the archive and inspect the
-adjacent `staged` directory for any changes before restoring. Automatic
-scans skip these recovery directories.
+Scratch and registered worktree virtual environments qualify after one day.
+A conventional locked checkout under the home or a data mount qualifies at
+seven days. Standalone environments in those locations qualify at thirty
+days. fsgc reads the interpreter configuration, package metadata and RECORD
+in Rust. A recorded file can already be missing. A modified installed file
+or an unrecognized file protects the environment. Editable source directories
+must exist separately and match the distribution's project name.
 
-fsgc recognizes Cargo's signed cache-directory tag, profile lock and fingerprint
-directory, including detached target directories. It can compact inactive
-`deps` and `incremental` directories after checking Cargo's profile locks and
-the artifact names. Unrecognized files keep the directory in place. The
-printed `cache.tar.gz` lives outside the target directory and can be extracted
-into the original build profile.
+For an eligible environment fsgc discards installed files that match uv's
+local wheel store or the source checkout. It can remove recognized bytecode
+when its source is available, and installer metadata generated from a
+matching local project. A package version outside the current lock may
+still have independent local duplicates. It stages the directory by renaming it on the same
+volume. Regular files without a verified equivalent and environment symlinks
+remain under the printed retained path. A sibling `sources.json` records the
+original location and local source paths. Removing the external package cache
+can invalidate those paths. fsgc creates no compressed copy and never invokes
+Python, a package installer or a network lookup. A registry URL alone cannot
+prove offline recovery. An interrupted deletion leaves its unprocessed entries
+inside the private `.fsgc-stage-*` directory recorded in the audit.
 
-Run `make check test build` to validate the CLI. Deletion requires Linux
-openat2, file leases, birth timestamps, same-volume atomic rename and an
-owned, protected parent directory. Unsupported candidates stay in place.
-
-For a cache with external hard links, fsgc may print a recovery directory
-instead of a tar file. Keep its three parts together: `retained/` contains
-the original directory entries that already shared an inode with another
-path, `private-files.tar.gz` holds the remaining files, and `RESTORE.txt`
-identifies the original path. With that path vacant, copy the retained tree
-there while preserving its existing links, then extract the archive in the
-original parent. For example, from a project's directory:
-
-```bash
-test ! -e .venv && test ! -L .venv &&
-  cp -alT -- "$recovery/retained" .venv &&
-  tar -xpf "$recovery/private-files.tar.gz"
-```
-
-The retained paths continue to refer to their original inodes. Removing
-an external wheel-cache name does not remove the recovery copy. Independent
-files remain independent. fsgc also recognizes signed mypy type-checker
-caches and uv's serialized public registry index. Unknown entries hold
-the whole candidate for review. Wheel archives and their lookup links stay
-in place when fsgc compacts a uv metadata index.
-
-A detached uv cache can qualify after one idle day when its cache tag, wheel
-index, archive directory and lock identify it. fsgc checks local filesystem
-symlinks and mount aliases for consumers, takes the uv lock and verifies an
-offline recovery archive. Configured caches, Git stores, pinned directories,
-external consumers and incomplete reference surveys keep the cache in place.
-
-Nested packages in a registered linked Git worktree inherit its scratch scope.
-fsgc checks the registration backlink. A conventional standalone venv under a
-home or mounted data directory can qualify after 30 days when its parent has
-no project manifest or uv lock. Managed tool stores stay outside this rule.
-The installed-file inventory, interpreter, activity and recovery checks still
-apply. For detached uv stores, age comes from the newest remaining bucket,
-file or project marker. Compacting an old index therefore does not mark its
-sibling packages as recently used.
-
-Cargo targets created by other build tools can lack CACHEDIR.TAG. In that case
-fsgc requires the cached compiler identity, a matching Cargo fingerprint record
-and the profile lock. For an unhashed shared library, both its dep-info record
-and its existing hard link in the build profile must agree.
+Run `make check test build` to validate the CLI with ordinary user permissions.

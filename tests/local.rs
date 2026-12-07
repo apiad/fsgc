@@ -197,6 +197,15 @@ fn environment(base: &Path, name: &str, days: u64, size: usize) -> std::path::Pa
         source.len()
     );
     fs::write(info.join("RECORD"), &record).unwrap();
+    let wheel = base.join("cache/archive-v0").join(format!("wheel-{size}"));
+    fs::create_dir_all(&wheel).unwrap();
+    fs::write(wheel.join("demo.py"), &bytes).unwrap();
+    let index = base.join("cache/wheels-v6/pypi/demo");
+    fs::create_dir_all(&index).unwrap();
+    let link = index.join(format!("1-{size}-any"));
+    if !link.exists() {
+        symlink(&wheel, link).unwrap();
+    }
     age_tree(&project, days);
     project
 }
@@ -216,40 +225,35 @@ fn auto_env(base: &Path, root: &Path) -> String {
     text.into()
 }
 #[test]
-fn older_weighted_environment_is_removed_and_restorable() {
+fn old_environment_with_a_missing_installed_file_is_cleaned_directly() {
     let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let b = temp.path();
     let old = environment(b, "old", 40, 2 << 20);
-    let recent = environment(b, "new", 3, 3 << 20);
+    environment(b, "new", 3, 2 << 20);
+    let record = old.join(".venv/lib/python3.13/site-packages/demo-1.dist-info/RECORD");
+    use std::io::Write;
+    writeln!(
+        fs::OpenOptions::new().append(true).open(record).unwrap(),
+        "missing.py,sha256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,0"
+    )
+    .unwrap();
+    age_tree(&old, 40);
     fs::rename(old.join(".venv"), old.join("env25")).unwrap();
     let out = auto_env(b, &b.join("worktrees"));
-    assert!(
-        !old.join("env25").exists() && recent.join(".venv").exists(),
-        "{out}"
-    );
-    let recovery = fs::read_dir(&old)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path().join("environment.tar.gz"))
-        .find(|p| p.is_file())
+    let first = out
+        .lines()
+        .find(|line| line.starts_with("Removed "))
         .unwrap();
-    let restore = tempfile::tempdir().unwrap();
-    tar::Archive::new(flate2::read::GzDecoder::new(
-        fs::File::open(recovery).unwrap(),
-    ))
-    .unpack(restore.path())
-    .unwrap();
+    assert!(first.contains(&format!("{:?}", old.join("env25"))), "{out}");
+    assert!(!old.join("env25").exists(), "{out}");
     assert_eq!(
-        fs::read(
-            restore
-                .path()
-                .join("env25/lib/python3.13/site-packages/demo.py")
-        )
-        .unwrap(),
-        vec![42u8; 2 << 20]
+        fs::read(b.join("cache/archive-v0/wheel-2097152/demo.py"))
+            .unwrap()
+            .len(),
+        2 << 20
     );
-    assert!(restore.path().join("env25/bin/python").is_symlink());
+    assert!(!out.contains(".tar.gz"));
 }
 #[test]
 fn modified_unknown_and_busy_environments_survive() {
@@ -271,7 +275,7 @@ fn modified_unknown_and_busy_environments_survive() {
     assert!(out.contains("modified installed file"), "{out}");
     let child = Command::new("sleep")
         .arg("60")
-        .current_dir(&project)
+        .current_dir(&env)
         .spawn()
         .unwrap();
     let mut child = child;
@@ -283,7 +287,7 @@ fn modified_unknown_and_busy_environments_survive() {
 }
 
 #[test]
-fn cargo_cache_keeps_unknown_files_and_restores_a_verified_build_artifact() {
+fn cargo_cache_keeps_unknown_files_and_removes_generated_artifacts() {
     let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let target = tmp.path().join("detached-build");
@@ -315,24 +319,8 @@ fn cargo_cache_keeps_unknown_files_and_restores_a_verified_build_artifact() {
     age_tree(&target, 10);
     let output = run(tmp.path(), &["--auto", "1b"]);
     assert!(!deps.exists() && output.contains("Removed"), "{output}");
-    let archive = fs::read_dir(tmp.path())
-        .unwrap()
-        .flatten()
-        .map(|e| e.path().join("cache.tar.gz"))
-        .find(|p| p.is_file())
-        .unwrap();
-    tar::Archive::new(flate2::read::GzDecoder::new(
-        fs::File::open(archive).unwrap(),
-    ))
-    .unpack(&profile)
-    .unwrap();
-    assert_eq!(fs::read(deps.join(artifact)).unwrap(), bytes);
-    assert_eq!(fs::read(staged).unwrap(), b"rust\0\0\0\x0aartifact");
-    use std::os::unix::fs::MetadataExt;
-    assert_eq!(
-        fs::metadata(deps.join(artifact)).unwrap().ino(),
-        fs::metadata(deps.join(alias)).unwrap().ino()
-    );
+    assert!(profile.join(".cargo-lock").is_file());
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
 }
 
 #[test]
@@ -378,6 +366,7 @@ fn editable_package_requires_retained_project_identity_and_preserves_source() {
         "{refused}"
     );
     fs::write(source.join("pyproject.toml"), "[project]\nname='demo'\n").unwrap();
+    fs::remove_dir_all(tmp.path().join("cache")).unwrap();
     let removed = auto_env(tmp.path(), &project);
     assert!(removed.contains("Removed") && !env.exists(), "{removed}");
     assert_eq!(
@@ -411,7 +400,7 @@ fn stdlib_environment_requires_its_local_base_interpreter() {
 }
 
 #[test]
-fn metadata_caches_keep_unknown_entries_and_restore_their_generated_data() {
+fn metadata_caches_keep_unknown_entries_and_remove_generated_data() {
     let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
     for mypy in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
@@ -450,16 +439,7 @@ fn metadata_caches_keep_unknown_entries_and_restore_their_generated_data() {
         age_tree(&base, 10);
         let result = run(tmp.path(), &["--auto", "1b"]);
         assert!(!dir.exists() && result.contains("Removed"), "{result}");
-        let a = fs::read_dir(tmp.path())
-            .unwrap()
-            .flatten()
-            .map(|e| e.path().join("cache.tar.gz"))
-            .find(|p| p.is_file())
-            .unwrap();
-        tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(a).unwrap()))
-            .unpack(&base)
-            .unwrap();
-        assert_eq!(fs::read(file).unwrap(), bytes);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
         if !mypy {
             assert!(base.join("archive-v0").is_dir());
         }
@@ -467,7 +447,7 @@ fn metadata_caches_keep_unknown_entries_and_restore_their_generated_data() {
 }
 
 #[test]
-fn shared_payload_survives_eviction_of_its_external_cache_name() {
+fn external_hardlinks_and_locally_modified_activation_scripts_survive() {
     use std::os::unix::fs::MetadataExt;
     let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
@@ -478,35 +458,44 @@ fn shared_payload_survives_eviction_of_its_external_cache_name() {
     fs::hard_link(env.join(payload), &external).unwrap();
     let inode = fs::metadata(&external).unwrap().ino();
     fs::write(env.join("bin/activate"), vec![7; 1 << 20]).unwrap();
+    let compiled = env.join("lib/python3.13/site-packages/__pycache__");
+    fs::create_dir(&compiled).unwrap();
+    fs::write(compiled.join("demo.cpython-313.pyc"), vec![0; 65536]).unwrap();
     age_tree(&project, 20);
     let output = auto_env(tmp.path(), &project);
     assert!(!env.exists() && output.contains("Removed"), "{output}");
-    let recovery = fs::read_dir(&project)
+    let saved = fs::read_dir(&project)
         .unwrap()
         .flatten()
-        .map(|e| e.path())
-        .find(|p| p.join("private-files.tar.gz").is_file())
+        .map(|e| e.path().join(".venv/bin/activate"))
+        .find(|p| p.is_file())
         .unwrap();
-    assert!(recovery.join("RESTORE.txt").is_file());
-    assert_eq!(
-        fs::metadata(recovery.join("retained").join(payload))
-            .unwrap()
-            .ino(),
-        inode
-    );
-    fs::remove_file(external).unwrap();
-    // Restore into a vacant original location, then overlay the private files.
-    fs::rename(recovery.join("retained"), &env).unwrap();
-    tar::Archive::new(flate2::read::GzDecoder::new(
-        fs::File::open(recovery.join("private-files.tar.gz")).unwrap(),
-    ))
-    .unpack(&project)
+    assert_eq!(fs::read(saved).unwrap(), vec![7; 1 << 20]);
+    assert_eq!(fs::metadata(&external).unwrap().ino(), inode);
+    assert_eq!(fs::read(&external).unwrap(), vec![42; 4 << 20]);
+}
+
+#[test]
+fn lock_mismatch_with_missing_cached_payload_keeps_original() {
+    let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let project = environment(tmp.path(), "changed-lock", 20, 1 << 20);
+    fs::write(
+        project.join("uv.lock"),
+        "[[package]]\nname='demo'\nversion='2'\n",
+    )
     .unwrap();
-    assert_eq!(fs::metadata(env.join(payload)).unwrap().ino(), inode);
-    assert_eq!(fs::read(env.join(payload)).unwrap(), vec![42; 4 << 20]);
-    assert_eq!(
-        fs::read(env.join("bin/activate")).unwrap(),
-        vec![7; 1 << 20]
+    fs::remove_dir_all(tmp.path().join("cache")).unwrap();
+    age_tree(&project, 20);
+    let output = auto_env(tmp.path(), &project);
+    assert!(
+        output.contains("no independently allocated disposable file blocks"),
+        "{output}"
+    );
+    assert!(
+        project
+            .join(".venv/lib/python3.13/site-packages/demo.py")
+            .is_file()
     );
 }
 

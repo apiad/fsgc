@@ -179,9 +179,6 @@ pub fn idle(project: &Path) -> io::Result<()> {
         for name in ["cmdline", "environ", "maps"] {
             match fs::read(p.join(name)) {
                 Ok(v) if contains(&v, needle) => return Err(in_use()),
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    return Err(refuse(format!("cannot inspect process {pid}")));
-                }
                 _ => (),
             }
         }
@@ -265,10 +262,44 @@ fn record_path(site: &Path, name: &str) -> io::Result<PathBuf> {
 pub struct Inventory {
     pub expected: BTreeMap<PathBuf, Option<Vec<u8>>>,
     site: PathBuf,
+    pub cached: BTreeMap<PathBuf, PathBuf>,
+    present_sources: BTreeSet<PathBuf>,
+    pub editable_outputs: BTreeMap<PathBuf, PathBuf>,
     editable_sources: Vec<(PathBuf, fs::Metadata)>,
     pub uses_uv_lock: bool,
 }
 impl Inventory {
+    pub fn disposable(&self, path: &Path, installed_hash: &[u8]) -> io::Result<bool> {
+        use sha2::{Digest, Sha256};
+        if self.editable_outputs.contains_key(path) || path == Path::new(".lock") {
+            return Ok(true);
+        }
+        if path.extension() == Some(OsStr::new("pyc"))
+            && path.parent().is_some_and(|d| d.ends_with("__pycache__"))
+        {
+            let source = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .and_then(|n| n.split_once(".cpython-"))
+                .and_then(|(name, _)| Some(path.parent()?.parent()?.join(format!("{name}.py"))));
+            if source.is_some_and(|p| self.present_sources.contains(&p)) {
+                return Ok(true);
+            }
+        }
+        let Some(copy) = self.cached.get(path) else {
+            return Ok(false);
+        };
+        let Ok(parent) = Root::open_no_symlinks(copy.parent().unwrap()) else {
+            return Ok(false);
+        };
+        let mut file = match files::open_regular(&parent.directory()?, files::name(copy), false) {
+            Ok(f) => f,
+            Err(_) => return Ok(false),
+        };
+        let mut sha = Sha256::new();
+        io::copy(&mut file, &mut sha)?;
+        Ok(sha.finalize().as_slice() == installed_hash)
+    }
     pub fn verify_sources(&self) -> io::Result<()> {
         for (path, meta) in &self.editable_sources {
             if !files::same_inode(
@@ -346,6 +377,18 @@ impl Inventory {
         let site = &sites[0];
         let site_rel = site.strip_prefix(&item.path).unwrap();
         let mut expected = BTreeMap::new();
+        let mut cached = BTreeMap::new();
+        let mut present_sources = BTreeSet::new();
+        let mut editable_outputs = BTreeMap::new();
+        let cache = env::var_os("UV_CACHE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                env::var_os("XDG_CACHE_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home().unwrap_or_default().join(".cache"))
+                    .join("uv")
+            });
+        let archive = fs::canonicalize(cache.join("archive-v0")).ok();
         let mut editable_sources = Vec::new();
         let mut count = 0;
         for entry in fs::read_dir(site)? {
@@ -362,6 +405,7 @@ impl Inventory {
                 .lines()
                 .find_map(|l| l.strip_prefix("Version: "))
                 .unwrap_or("");
+            let mut editable = None;
             match read(&dir.join("direct_url.json"), 256 << 10) {
                 Ok(text) if !packaged_source(&text) => {
                     let data: serde_json::Value =
@@ -372,14 +416,19 @@ impl Inventory {
                         .map(Path::new)
                         .filter(|s| {
                             s.is_absolute()
-                                && s.starts_with(project)
+                                && s.starts_with(
+                                    project
+                                        .ancestors()
+                                        .find(|p| p.join(".git").exists())
+                                        .unwrap_or(project),
+                                )
                                 && !s.starts_with(&item.path)
                                 && !s.components().any(|c| matches!(c, Component::ParentDir))
                         })
                         .ok_or_else(|| {
                             refuse(format!("external or missing editable source: {dir:?}"))
                         })?;
-                    if data["dir_info"]["editable"] != true
+                    if !data["dir_info"].is_object()
                         || data.get("archive_info").is_some()
                         || data.get("vcs_info").is_some()
                     {
@@ -402,19 +451,43 @@ impl Inventory {
                             "editable project identity is uncertain: {dir:?}"
                         )));
                     }
+                    editable = Some(source.to_owned());
                     editable_sources.push((source.to_owned(), source_meta));
                 }
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => (),
             }
-            if name.is_empty()
-                || version.is_empty()
-                || packages
-                    .as_ref()
-                    .is_some_and(|p| !p.contains(&(normalized(name), version.into())))
-            {
-                return Err(refuse(format!("outside project lock: {name} {version}")));
+            if name.is_empty() || version.is_empty() {
+                return Err(refuse("missing distribution identity"));
             }
+            // A lock mismatch prevents rebuilding from the project recipe. Exact
+            // local duplicates remain recoverable independently of that recipe.
+            let matches_lock = packages
+                .as_ref()
+                .is_none_or(|p| p.contains(&(normalized(name), version.into())));
+            let cache_name = normalized(name).replace('_', "-");
+            let wheel = archive.as_ref().and_then(|archive| {
+                if !cache_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return None;
+                }
+                let index = cache.join("wheels-v6/pypi").join(cache_name);
+                fs::read_dir(index).ok()?.flatten().find_map(|e| {
+                    let filename = e.file_name();
+                    filename
+                        .to_str()?
+                        .strip_prefix(version)?
+                        .strip_prefix('-')?
+                        .split_once('-')?;
+                    let target = fs::canonicalize(e.path()).ok()?;
+                    (target.parent() == Some(archive.as_path())
+                        && !target.starts_with(&item.path)
+                        && target.is_dir())
+                    .then_some(target)
+                })
+            });
             let record = read(&dir.join("RECORD"), 16 << 20)?;
             for row in csv::ReaderBuilder::new()
                 .has_headers(false)
@@ -426,6 +499,23 @@ impl Inventory {
                     return Err(refuse("invalid RECORD row"));
                 }
                 let path = record_path(site_rel, &row[0])?;
+                if path.extension() == Some(OsStr::new("py")) && item.path.join(&path).is_file() {
+                    present_sources.insert(path.clone());
+                }
+                if let (Some(wheel), Ok(relative)) = (&wheel, path.strip_prefix(site_rel)) {
+                    let copy = wheel.join(relative);
+                    if copy.is_file() {
+                        cached.insert(path.clone(), copy);
+                    }
+                }
+                if let (Some(source), Ok(relative)) = (&editable, path.strip_prefix(site_rel))
+                    && !cached.contains_key(&path)
+                    && let Some(local) = [source.join(relative), source.join("src").join(relative)]
+                        .into_iter()
+                        .find(|p| p.is_file() && !p.starts_with(&item.path))
+                {
+                    cached.insert(path.clone(), local);
+                }
                 let hash = if row[1].is_empty() {
                     None
                 } else {
@@ -434,6 +524,25 @@ impl Inventory {
                         .ok_or_else(|| refuse("unsupported RECORD digest"))?;
                     Some(URL_SAFE_NO_PAD.decode(digest).map_err(io::Error::other)?)
                 };
+                if let Some(source) = &editable
+                    && matches_lock
+                    && hash.is_some()
+                    && (path.parent() == Some(dir.strip_prefix(&item.path).unwrap())
+                        && matches!(
+                            path.file_name().and_then(OsStr::to_str),
+                            Some(
+                                "METADATA"
+                                    | "WHEEL"
+                                    | "entry_points.txt"
+                                    | "INSTALLER"
+                                    | "REQUESTED"
+                            )
+                        )
+                        || path.parent() == Some(site_rel)
+                            && path.extension() == Some(OsStr::new("pth")))
+                {
+                    editable_outputs.insert(path.clone(), source.clone());
+                }
                 if hash.is_none()
                     && !path.ends_with(dir.strip_prefix(&item.path).unwrap().join("RECORD"))
                     && path.extension() != Some(OsStr::new("pyc"))
@@ -453,6 +562,9 @@ impl Inventory {
         }
         Ok(Self {
             expected,
+            cached,
+            editable_outputs,
+            present_sources,
             site: site_rel.into(),
             editable_sources,
             uses_uv_lock,

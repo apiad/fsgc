@@ -2,10 +2,9 @@ mod cargo_cache;
 mod discovery;
 mod executor;
 mod files;
+mod generated;
 mod metadata_cache;
-mod uv_cache;
 mod venv;
-mod venv_archive;
 use clap::Parser;
 use discovery::{Event, Item};
 use executor::Attempt;
@@ -86,7 +85,6 @@ fn allowed(i: &Item) -> bool {
     venv::candidate(i)
         || cargo_cache::candidate(i)
         || metadata_cache::candidate(i)
-        || uv_cache::candidate(i)
         || (i.keeper.is_some() && i.days >= 30 && i.blocks > 0)
 }
 enum Outcome {
@@ -105,7 +103,6 @@ fn clean(root: &Root, item: &Item, log: &File) -> io::Result<Outcome> {
     let outcome = if item.kind == "Python environment"
         || cargo_cache::candidate(item)
         || metadata_cache::candidate(item)
-        || uv_cache::candidate(item)
     {
         println!(
             "Checking {:?} · {} days × {} · score {}",
@@ -114,9 +111,9 @@ fn clean(root: &Root, item: &Item, log: &File) -> io::Result<Outcome> {
             size(item.blocks),
             item.score()
         );
-        venv_archive::clean(root, item, &attempt)
+        generated::clean(root, item, &attempt)
     } else {
-        executor::remove_copy(root, item, &attempt).map(|()| item.keeper.clone().unwrap())
+        executor::remove_copy(root, item, &attempt).map(|()| item.keeper.clone())
     };
     let after = root.space()?.bytes();
     match outcome {
@@ -126,12 +123,15 @@ fn clean(root: &Root, item: &Item, log: &File) -> io::Result<Outcome> {
                 "removed {:?} retained {:?} observed_credit={credit}",
                 item.path, retained
             ))?;
-            println!(
-                "Removed {:?} · retained {:?} · measured {}",
-                item.path,
-                retained,
-                size(credit)
-            );
+            if let Some(path) = retained {
+                println!(
+                    "Removed {:?} · retained {path:?} · measured {}",
+                    item.path,
+                    size(credit)
+                );
+            } else {
+                println!("Removed {:?} · measured {}", item.path, size(credit));
+            }
             Ok(Outcome::Removed(credit))
         }
         Err(e) if attempt.fatal.get() || attempt.committed.get() => Err(e),
@@ -267,7 +267,7 @@ fn run(args: Args) -> io::Result<()> {
         );
         coverage_note();
         if credited < goal && !largest.is_empty() {
-            println!("Largest retained candidates (allocated bytes before recovery costs)");
+            println!("Largest retained candidates (allocated bytes before cleanup)");
             for (bytes, path, reason) in largest {
                 println!("  {bytes} bytes · {path:?} · {reason}");
             }
@@ -296,11 +296,8 @@ fn run(args: Args) -> io::Result<()> {
                 i.days,
                 if venv::candidate(i) {
                     "verify offline environment"
-                } else if cargo_cache::candidate(i)
-                    || metadata_cache::candidate(i)
-                    || uv_cache::candidate(i)
-                {
-                    "verify build cache and retain archive"
+                } else if cargo_cache::candidate(i) || metadata_cache::candidate(i) {
+                    "verify generated cache files"
                 } else if allowed(i) {
                     "verify local copy"
                 } else {
