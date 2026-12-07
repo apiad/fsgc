@@ -16,9 +16,7 @@ pub struct Item {
 }
 impl Item {
     pub fn score(&self) -> u128 {
-        u128::from(self.blocks)
-            * u128::from(1 + self.days.min(180))
-            * if self.keeper.is_some() { 4 } else { 1 }
+        u128::from(self.blocks) * u128::from(self.days)
     }
 }
 pub fn pinned(path: &Path) -> bool {
@@ -113,12 +111,21 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
             } else {
                 0
             };
+            if path
+                .file_name()
+                .is_some_and(|n| n.as_encoded_bytes().starts_with(b".fsgc-venv-"))
+            {
+                return;
+            }
             if files::recovery_name(files::name(&path).as_os_str()) {
                 if meta.is_dir() {
                     recovery.push(path);
                 }
             } else if meta.is_dir() {
-                if path.ends_with(".git") {
+                if path.ends_with(".git")
+                    || path.ends_with("overlay2")
+                    || path.ends_with("io.containerd.snapshotter.v1.overlayfs")
+                {
                     return;
                 }
                 if let Some(kind) = family(&path, root) {
@@ -172,7 +179,9 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
             return Ok(skipped);
         }
     }
+    let mut ranked = Vec::new();
     for mut item in measures {
+        let mut latest = item.meta.mtime().max(crate::venv::project_time(&item.path));
         let mut pending = vec![item.path.clone()];
         while let Some(path) = pending.pop() {
             emit(Event::Visit(&path))?;
@@ -180,6 +189,7 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
                 continue;
             }
             if entries(root, &path, &mut skipped, |p, m| {
+                latest = latest.max(m.mtime());
                 if m.is_dir() && !files::recovery_name(files::name(&p).as_os_str()) {
                     pending.push(p);
                 } else {
@@ -191,9 +201,14 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
                 skipped += 1;
             }
         }
-        if emit(Event::Batch(vec![item]))? {
-            break;
+        if item.kind == "Python environment" {
+            item.days = now.saturating_sub(latest.max(0) as u64) / 86400;
         }
+        ranked.push(item);
+    }
+    ranked.sort_by(|a, b| b.score().cmp(&a.score()).then_with(|| a.path.cmp(&b.path)));
+    if !ranked.is_empty() {
+        emit(Event::Batch(ranked))?;
     }
     Ok(skipped)
 }

@@ -1,6 +1,8 @@
 mod discovery;
 mod executor;
 mod files;
+mod venv;
+mod venv_archive;
 use clap::Parser;
 use discovery::{Event, Item};
 use executor::Attempt;
@@ -53,7 +55,7 @@ fn size(n: u64) -> String {
     format!("{n} B")
 }
 fn allowed(i: &Item) -> bool {
-    i.keeper.is_some() && i.days >= 30 && i.blocks > 0
+    venv::candidate(i) || (i.keeper.is_some() && i.days >= 30 && i.blocks > 0)
 }
 fn clean(root: &Root, item: &Item, log: &File) -> io::Result<u64> {
     let before = root.space()?.bytes();
@@ -64,19 +66,30 @@ fn clean(root: &Root, item: &Item, log: &File) -> io::Result<u64> {
         fatal: Cell::new(false),
         committed: Cell::new(false),
     };
-    let outcome = executor::remove_copy(root, item, &attempt);
+    let outcome = if item.kind == "Python environment" {
+        println!(
+            "Checking {:?} · {} days × {} · score {}",
+            item.path,
+            item.days,
+            size(item.blocks),
+            item.score()
+        );
+        venv_archive::clean(root, item, &attempt)
+    } else {
+        executor::remove_copy(root, item, &attempt).map(|()| item.keeper.clone().unwrap())
+    };
     let after = root.space()?.bytes();
     match outcome {
-        Ok(()) => {
+        Ok(retained) => {
             let credit = after.saturating_sub(before).min(u128::from(item.blocks)) as u64;
             attempt.record(format_args!(
                 "removed {:?} retained {:?} observed_credit={credit}",
-                item.path, item.keeper
+                item.path, retained
             ))?;
             println!(
                 "Removed {:?} · retained {:?} · measured {}",
                 item.path,
-                item.keeper.as_ref().unwrap(),
+                retained,
                 size(credit)
             );
             Ok(credit)
@@ -188,7 +201,9 @@ fn run(args: Args) -> io::Result<()> {
                 i.kind,
                 i.path.strip_prefix(&root.path).unwrap_or(&i.path),
                 i.days,
-                if allowed(i) {
+                if venv::candidate(i) {
+                    "verify offline environment"
+                } else if allowed(i) {
                     "verify local copy"
                 } else {
                     "review only"
@@ -196,7 +211,7 @@ fn run(args: Args) -> io::Result<()> {
             );
         }
         if interactive && !pending_recovery && items.iter().any(allowed) {
-            print!("\nVerify and remove copy number (Enter keeps all): ");
+            print!("\nVerify and remove candidate number (Enter keeps all): ");
             io::stdout().flush()?;
             let mut answer = String::new();
             io::stdin().read_line(&mut answer)?;

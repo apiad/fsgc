@@ -1,0 +1,321 @@
+use crate::{
+    discovery::{Item, pinned},
+    executor::Attempt,
+    files::{self, Lease, Root},
+    venv::{self, Inventory, refuse},
+};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::CString,
+    fs::{self, File, Metadata},
+    io::{self, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, PermissionsExt},
+        },
+    },
+    path::{Path, PathBuf},
+};
+
+struct Member {
+    meta: Metadata,
+    target: Option<PathBuf>,
+    hash: Option<Vec<u8>>,
+}
+type Manifest = BTreeMap<PathBuf, Member>;
+
+fn unchanged(a: &Metadata, b: &Metadata) -> bool {
+    files::same_inode(a, b)
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+        && a.mode() == b.mode()
+        && a.len() == b.len()
+}
+fn digest(mut f: impl Read) -> io::Result<Vec<u8>> {
+    let mut sha = Sha256::new();
+    io::copy(&mut f, &mut sha)?;
+    Ok(sha.finalize().to_vec())
+}
+fn snapshot(env: &Root, inv: &Inventory) -> io::Result<Manifest> {
+    let mut manifest = Manifest::new();
+    let mut pending = vec![PathBuf::new()];
+    let mut shared = BTreeSet::new();
+    while let Some(rel) = pending.pop() {
+        let dir = env.entry(&env.path.join(&rel))?;
+        let mut entries = files::Entries::open(&dir)?;
+        while let Some(name) = entries.next()? {
+            let path = rel.join(&name);
+            let anchored = files::fd_path(&dir).join(&name);
+            let meta = fs::symlink_metadata(&anchored)?;
+            if name == ".fsgc-pin"
+                || meta.uid() != unsafe { libc::geteuid() }
+                || meta.gid() != unsafe { libc::getegid() }
+                || meta.mode() & 0o7000 != 0
+                || (!meta.file_type().is_symlink() && meta.mode() & 0o002 != 0)
+            {
+                return Err(refuse(format!("protected or unsupported entry: {path:?}")));
+            }
+            let c = CString::new(anchored.as_os_str().as_bytes())?;
+            if unsafe { libc::llistxattr(c.as_ptr(), std::ptr::null_mut(), 0) } != 0 {
+                return Err(refuse(format!("extended metadata: {path:?}")));
+            }
+            let mut target = None;
+            let mut hash = None;
+            if meta.is_dir() {
+                env.entry(&env.path.join(&path))?;
+                pending.push(path.clone());
+            } else {
+                if !inv.generated(&path) {
+                    return Err(refuse(format!("outside package inventory: {path:?}")));
+                }
+                if meta.file_type().is_symlink() {
+                    target = Some(fs::read_link(&anchored)?);
+                    if inv.expected.get(&path).is_some_and(Option::is_some) {
+                        return Err(refuse(format!(
+                            "package file replaced by symlink: {path:?}"
+                        )));
+                    }
+                } else if meta.is_file() {
+                    if meta.nlink() > 1 && !shared.insert((meta.dev(), meta.ino())) {
+                        return Err(refuse(format!("internal hard links: {path:?}")));
+                    }
+                    let f = files::open_regular(&dir, Path::new(&name), false)?;
+                    if !unchanged(&meta, &f.metadata()?) {
+                        return Err(refuse("installation changed during inventory"));
+                    }
+                    let value = digest(&f)?;
+                    if inv
+                        .expected
+                        .get(&path)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|want| want != &value)
+                    {
+                        return Err(refuse(format!("modified installed file: {path:?}")));
+                    }
+                    hash = Some(value);
+                } else {
+                    return Err(refuse(format!("special file: {path:?}")));
+                }
+            }
+            manifest.insert(path, Member { meta, target, hash });
+        }
+    }
+    for p in inv.expected.keys() {
+        if !manifest.contains_key(p) && p.extension() != Some(std::ffi::OsStr::new("pyc")) {
+            return Err(refuse(format!("installed file is missing: {p:?}")));
+        }
+    }
+    Ok(manifest)
+}
+struct LimitedFile<'a> {
+    file: &'a File,
+    remaining: u64,
+}
+impl Write for LimitedFile<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() as u64 > self.remaining {
+            return Err(refuse(
+                "recovery archive exceeds available space or expected savings",
+            ));
+        }
+        let n = self.file.write(data)?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+fn archive(env: &Root, manifest: &Manifest, out: &File, limit: u64) -> io::Result<()> {
+    let mut tar = tar::Builder::new(GzEncoder::new(
+        LimitedFile {
+            file: out,
+            remaining: limit,
+        },
+        Compression::fast(),
+    ));
+    let mut top = tar::Header::new_gnu();
+    top.set_metadata(&env.directory()?.metadata()?);
+    top.set_size(0);
+    top.set_cksum();
+    tar.append_data(&mut top, ".venv", io::empty())?;
+    for (p, member) in manifest {
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&member.meta);
+        let path = Path::new(".venv").join(p);
+        if let Some(target) = &member.target {
+            header.set_size(0);
+            tar.append_link(&mut header, &path, target)?;
+        } else if member.meta.is_dir() {
+            header.set_size(0);
+            tar.append_data(&mut header, path, io::empty())?;
+        } else {
+            let f = files::open_regular(&env.parent(&env.path.join(p))?, files::name(p), false)?;
+            if !unchanged(&member.meta, &f.metadata()?) {
+                return Err(refuse("installation changed before archiving"));
+            }
+            tar.append_data(&mut header, path, f)?;
+        }
+    }
+    tar.into_inner()?.finish()?.file.sync_all()
+}
+fn verify_archive(path: &Path, manifest: &Manifest) -> io::Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut archive = tar::Archive::new(GzDecoder::new(File::open(path)?));
+    for e in archive.entries()? {
+        let mut e = e?;
+        let entry = e.path()?.into_owned();
+        if entry == Path::new(".venv") {
+            continue;
+        }
+        let rel = entry.strip_prefix(".venv").map_err(io::Error::other)?;
+        let m = manifest
+            .get(rel)
+            .ok_or_else(|| refuse("unexpected archive member"))?;
+        let h = e.header();
+        let ty = h.entry_type();
+        let correct = if let Some(target) = &m.target {
+            ty.is_symlink() && e.link_name()?.as_deref() == Some(target)
+        } else if m.meta.is_dir() {
+            ty.is_dir()
+        } else {
+            ty.is_file() && e.size() == m.meta.len()
+        };
+        if !correct || h.mode()? & 0o7777 != m.meta.mode() & 0o7777 || !seen.insert(rel.to_owned())
+        {
+            return Err(refuse("archive metadata verification failed"));
+        }
+        if let Some(hash) = &m.hash
+            && digest(&mut e)? != *hash
+        {
+            return Err(refuse("archive content verification failed"));
+        }
+    }
+    // Consume the gzip footer so a truncated or corrupt trailer also fails.
+    io::copy(&mut archive.into_inner(), &mut io::sink())?;
+    if seen.len() != manifest.len() {
+        return Err(refuse("incomplete recovery archive"));
+    }
+    Ok(())
+}
+fn purge(stage: &Root, manifest: &Manifest) -> io::Result<()> {
+    for (path, m) in manifest.iter().rev() {
+        let parent = stage.parent(&stage.path.join(path))?;
+        let current = files::fd_path(&parent).join(files::name(path));
+        let meta = fs::symlink_metadata(&current)?;
+        if !files::same_inode(&meta, &m.meta) || (!meta.is_dir() && !unchanged(&meta, &m.meta)) {
+            return Err(refuse(format!("staged entry changed: {path:?}")));
+        }
+        if meta.is_dir() {
+            fs::remove_dir(&current)?;
+        } else if meta.is_file() && path != Path::new(".lock") {
+            let f = files::open_regular(&parent, files::name(path), false)?;
+            let lease = Lease::acquire(&f, false)?;
+            if !unchanged(&m.meta, &f.metadata()?) || !lease.intact() {
+                return Err(refuse("staged file is active"));
+            }
+            fs::remove_file(current)?;
+        } else {
+            fs::remove_file(current)?;
+        }
+    }
+    fs::remove_dir(&stage.path)
+}
+
+pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<PathBuf> {
+    let project = item.path.parent().unwrap();
+    if !venv::candidate(item) || pinned(&item.path) {
+        return Err(refuse("pinned or outside a disposable worktree"));
+    }
+    let parent = root.parent(&item.path)?;
+    let parent_meta = parent.metadata()?;
+    if parent_meta.uid() != unsafe { libc::geteuid() } || parent_meta.mode() & 0o022 != 0 {
+        return Err(refuse("worktree has other writers"));
+    }
+    let env = Root::open_no_symlinks(&item.path)?;
+    if !files::same_inode(&item.meta, &env.directory()?.metadata()?)
+        || files::mount_id(&parent)? != files::mount_id(&env.directory()?)?
+    {
+        return Err(refuse("environment identity or mount changed"));
+    }
+    let lock = files::open_regular(&env.directory()?, Path::new(".lock"), false)?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(refuse("uv lock is busy"));
+    }
+    venv::idle(project)?;
+    let inventory = Inventory::load(root, item)?;
+    let manifest = snapshot(&env, &inventory)?;
+    let scratch = tempfile::Builder::new()
+        .prefix(".fsgc-venv-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(files::fd_path(&parent))?;
+    let name = files::name(scratch.path()).to_owned();
+    let dir = files::open_entry(&parent, &name)?;
+    let path = files::fd_path(&dir).join("environment.tar.gz");
+    let archive_file = File::create_new(&path)?;
+    let free = u64::try_from(root.space()?.bytes()).unwrap_or(u64::MAX);
+    let limit = free
+        .saturating_sub(32 << 20)
+        .min(item.blocks.saturating_sub(8192));
+    archive(&env, &manifest, &archive_file, limit)?;
+    if archive_file.metadata()?.blocks() * 512 >= item.blocks {
+        return Err(refuse("archive consumes all reclaimable bytes"));
+    }
+    verify_archive(&path, &manifest)?;
+    archive_file.set_permissions(fs::Permissions::from_mode(0o400))?;
+    archive_file.sync_all()?;
+    files::sync_directory(&dir)?;
+    files::sync_directory(&parent)?;
+    venv::idle(project)?;
+    if pinned(&item.path)
+        || !root.still_at(&item.path, &parent)?
+        || !files::same_inode(&item.meta, &root.entry(&item.path)?.metadata()?)
+    {
+        return Err(refuse("worktree changed before commit"));
+    }
+    let recovery = project.join(&name).join("environment.tar.gz");
+    attempt.begin(&format!("extract {recovery:?} into {project:?}"))?;
+    // Keep the verified recovery copy across interruption from this point on.
+    let _retained = scratch.keep();
+    files::rename(&parent, Path::new(".venv"), &dir, Path::new("staged"))?;
+    attempt.fatal.set(true);
+    files::sync_directory(&parent)?;
+    files::sync_directory(&dir)?;
+    let staged = Root::open_no_symlinks(&project.join(&name).join("staged"))?;
+    if !files::same_inode(&item.meta, &staged.directory()?.metadata()?) {
+        return Err(refuse("staged directory identity changed"));
+    }
+    let validate = || -> io::Result<()> {
+        venv::idle(project)?;
+        let check = snapshot(&staged, &inventory)?;
+        if pinned(&project.join(".venv"))
+            || check.len() != manifest.len()
+            || !manifest.iter().all(|(p, m)| {
+                check.get(p).is_some_and(|c| {
+                    unchanged(&m.meta, &c.meta) && m.hash == c.hash && m.target == c.target
+                })
+            })
+        {
+            return Err(refuse("environment changed during archiving"));
+        }
+        Ok(())
+    };
+    if let Err(e) = validate() {
+        files::rename(&dir, Path::new("staged"), &parent, Path::new(".venv"))?;
+        files::sync_directory(&parent)?;
+        attempt.fatal.set(false);
+        return Err(e);
+    }
+    purge(&staged, &manifest).map_err(|e| {
+        refuse(format!(
+            "{e}; inspect staged tree and retained archive at {recovery:?}"
+        ))
+    })?;
+    files::sync_directory(&dir)?;
+    attempt.committed.set(true);
+    Ok(recovery)
+}

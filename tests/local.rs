@@ -27,7 +27,7 @@ fn old(path: &Path) {
 }
 #[test]
 fn offline_project_review_and_verified_downloads() {
-    let _volume = VOLUME.lock().unwrap();
+    let _volume = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("Downloads");
     fs::create_dir(&dir).unwrap();
@@ -70,7 +70,7 @@ fn offline_project_review_and_verified_downloads() {
 }
 #[test]
 fn recent_and_linked_copies_survive() {
-    let _volume = VOLUME.lock().unwrap();
+    let _volume = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir().unwrap();
     let d = root.path().join("Downloads");
     fs::create_dir(&d).unwrap();
@@ -86,7 +86,7 @@ fn recent_and_linked_copies_survive() {
 
 #[test]
 fn positive_target_stops_before_unrelated_subtree() {
-    let _volume = VOLUME.lock().unwrap();
+    let _volume = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("Downloads");
     fs::create_dir(&dir).unwrap();
@@ -104,4 +104,161 @@ fn positive_target_stops_before_unrelated_subtree() {
         output.contains("remaining 0 B") && !output.contains("Node dependencies"),
         "{output}"
     );
+}
+
+fn age_tree(p: &Path, days: u64) {
+    if p.is_symlink() {
+        return;
+    }
+    if p.is_dir() {
+        for e in fs::read_dir(p).unwrap() {
+            age_tree(&e.unwrap().path(), days);
+        }
+    }
+    let t = SystemTime::now() - Duration::from_secs(days * 86400);
+    fs::File::open(p)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(t))
+        .unwrap();
+}
+fn environment(base: &Path, name: &str, days: u64, size: usize) -> std::path::PathBuf {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let project = base.join("worktrees").join(name);
+    let env = project.join(".venv");
+    let site = env.join("lib/python3.13/site-packages");
+    let info = site.join("demo-1.dist-info");
+    let base_bin = base.join("interpreter/bin");
+    fs::create_dir_all(&base_bin).unwrap();
+    fs::write(base_bin.join("python"), "local interpreter fixture").unwrap();
+    fs::create_dir_all(&info).unwrap();
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir(env.join("bin")).unwrap();
+    symlink(base_bin.join("python"), env.join("bin/python")).unwrap();
+    fs::write(env.join(".lock"), "").unwrap();
+    fs::write(
+        env.join("pyvenv.cfg"),
+        format!(
+            "home = {}\nuv = 1\ninclude-system-site-packages = false\n",
+            base_bin.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        project.join("pyproject.toml"),
+        "[project]\nname='fixture'\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("uv.lock"),
+        "[[package]]\nname='demo'\nversion='1'\n",
+    )
+    .unwrap();
+    let meta = b"Name: demo\nVersion: 1\n";
+    fs::write(info.join("METADATA"), meta).unwrap();
+    let bytes = vec![42u8; size];
+    fs::write(site.join("demo.py"), &bytes).unwrap();
+    let record = format!(
+        "demo.py,sha256={},{}\ndemo-1.dist-info/METADATA,sha256={},{}\ndemo-1.dist-info/RECORD,,\n",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(&bytes)),
+        size,
+        URL_SAFE_NO_PAD.encode(Sha256::digest(meta)),
+        meta.len()
+    );
+    fs::write(info.join("RECORD"), &record).unwrap();
+    let cached = base.join("cache/archive-v0/example");
+    fs::create_dir_all(cached.join("demo-1.dist-info")).unwrap();
+    fs::write(cached.join("demo-1.dist-info/RECORD"), record).unwrap();
+    fs::write(cached.join("demo-1.dist-info/METADATA"), meta).unwrap();
+    fs::write(cached.join("demo.py"), bytes).unwrap();
+    age_tree(&project, days);
+    project
+}
+fn auto_env(base: &Path, root: &Path) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_fsgc"))
+        .args(["--auto", "1b"])
+        .arg(root)
+        .env("UV_CACHE_DIR", base.join("cache"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{text} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text.into()
+}
+#[test]
+fn older_weighted_environment_is_removed_and_restorable() {
+    let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let b = temp.path();
+    let old = environment(b, "old", 40, 2 << 20);
+    let recent = environment(b, "new", 3, 3 << 20);
+    let out = auto_env(b, &b.join("worktrees"));
+    assert!(
+        !old.join(".venv").exists() && recent.join(".venv").exists(),
+        "{out}"
+    );
+    let recovery = fs::read_dir(&old)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("environment.tar.gz"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let restore = tempfile::tempdir().unwrap();
+    tar::Archive::new(flate2::read::GzDecoder::new(
+        fs::File::open(recovery).unwrap(),
+    ))
+    .unpack(restore.path())
+    .unwrap();
+    assert_eq!(
+        fs::read(
+            restore
+                .path()
+                .join(".venv/lib/python3.13/site-packages/demo.py")
+        )
+        .unwrap(),
+        vec![42u8; 2 << 20]
+    );
+    assert!(restore.path().join(".venv/bin/python").is_symlink());
+}
+#[test]
+fn modified_unknown_busy_and_uncached_environments_survive() {
+    let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let b = temp.path();
+    let project = environment(b, "protected", 30, 1 << 20);
+    let env = project.join(".venv");
+    let extra = env.join("evidence.txt");
+    fs::write(&extra, "keep").unwrap();
+    age_tree(&project, 30);
+    let out = auto_env(b, &project);
+    assert!(out.contains("outside package inventory"), "{out}");
+    fs::remove_file(extra).unwrap();
+    let payload = env.join("lib/python3.13/site-packages/demo.py");
+    fs::write(&payload, b"changed").unwrap();
+    age_tree(&project, 30);
+    let out = auto_env(b, &project);
+    assert!(out.contains("modified installed file"), "{out}");
+    let child = Command::new("sleep")
+        .arg("60")
+        .current_dir(&project)
+        .spawn()
+        .unwrap();
+    let mut child = child;
+    let out = auto_env(b, &project);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(out.contains("references the worktree"), "{out}");
+    fs::rename(
+        b.join("cache/archive-v0/example/demo-1.dist-info"),
+        b.join("absent"),
+    )
+    .unwrap();
+    let out = auto_env(b, &project);
+    assert!(out.contains("missing cached package"), "{out}");
+    assert!(payload.exists());
 }

@@ -386,7 +386,7 @@ impl Drop for Lease<'_> {
     }
 }
 
-fn rename(from: &File, old: &Path, to: &File, new: &Path) -> io::Result<()> {
+pub(crate) fn rename(from: &File, old: &Path, to: &File, new: &Path) -> io::Result<()> {
     let old = CString::new(old.as_os_str().as_bytes())?;
     let new = CString::new(new.as_os_str().as_bytes())?;
     if unsafe {
