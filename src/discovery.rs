@@ -16,20 +16,25 @@ pub struct Item {
 }
 impl Item {
     pub fn score(&self) -> u128 {
-        u128::from(self.blocks)
-            * u128::from(1 + self.days.min(180))
-            * if self.keeper.is_some() { 4 } else { 1 }
+        u128::from(self.blocks) * u128::from(self.days)
+    }
+}
+fn direct_pin(dir: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(dir.join(".fsgc-pin")) {
+        Ok(_) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
     }
 }
 pub fn pinned(path: &Path) -> bool {
-    path.ancestors()
-        .any(|dir| match fs::symlink_metadata(dir.join(".fsgc-pin")) {
-            Ok(_) => true,
-            Err(e) => !matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ),
-        })
+    path.ancestors().any(|dir| direct_pin(dir).unwrap_or(true))
 }
 pub fn allocated(meta: &Metadata) -> u64 {
     if meta.is_file() && meta.nlink() == 1 {
@@ -52,15 +57,23 @@ fn original(name: &str) -> Option<String> {
     Some(format!("{prefix}{suffix}"))
 }
 fn family(path: &Path, root: &Root) -> Option<&'static str> {
-    if path.ends_with(".venv") && root.entry(&path.join("pyvenv.cfg")).is_ok() {
+    if root.entry(&path.join("pyvenv.cfg")).is_ok() {
         Some("Python environment")
     } else if path.ends_with("node_modules")
         && root.entry(&path.parent()?.join("package.json")).is_ok()
     {
         Some("Node dependencies")
-    } else if path.ends_with(".cache/uv") || path.ends_with(".npm/_cacache") {
+    } else if let Some(kind) = crate::metadata_cache::kind(root, path) {
+        Some(kind)
+    } else if path.ends_with(".npm/_cacache") {
         Some("Package cache")
-    } else if path.ends_with("target") && root.entry(&path.parent()?.join("Cargo.toml")).is_ok() {
+    } else if let Some(kind) = crate::cargo_cache::kind(root, path) {
+        Some(kind)
+    } else if path.ends_with("target")
+        && root.entry(&path.parent()?.join("Cargo.toml")).is_ok()
+        && root.entry(&path.join("CACHEDIR.TAG")).is_err()
+        && !crate::cargo_cache::has_compiler_profile(root, path)
+    {
         Some("Rust build")
     } else {
         None
@@ -73,10 +86,29 @@ pub enum Event<'a> {
     Batch(Vec<Item>),
     Recovery(PathBuf),
 }
+#[derive(Default)]
+pub struct Coverage {
+    pub skipped: usize,
+    pub first_error: Option<(PathBuf, io::Error)>,
+}
+impl Coverage {
+    fn skip(&mut self, path: &Path, e: io::Error) {
+        self.skipped += 1;
+        if self.first_error.is_none() {
+            self.first_error = Some((path.to_owned(), e));
+        }
+    }
+    fn pinned_or_inaccessible(&mut self, path: &Path) -> bool {
+        direct_pin(path).unwrap_or_else(|e| {
+            self.skip(path, e);
+            true
+        })
+    }
+}
 fn entries(
     root: &Root,
     path: &Path,
-    skipped: &mut usize,
+    coverage: &mut Coverage,
     mut handle: impl FnMut(PathBuf, Metadata),
 ) -> io::Result<()> {
     let dir = root.entry(path)?;
@@ -85,40 +117,67 @@ fn entries(
         match files::open_entry(&dir, Path::new(&name)).and_then(|f| f.metadata()) {
             Ok(meta) => handle(path.join(name), meta),
             Err(e) if matches!(e.raw_os_error(), Some(libc::EXDEV | libc::ELOOP)) => (),
-            Err(_) => *skipped += 1,
+            Err(e) => coverage.skip(&path.join(name), e),
         }
     }
     Ok(())
 }
-pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io::Result<usize> {
+pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io::Result<Coverage> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_secs();
     let mut queue = VecDeque::from([root.path.clone()]);
     let mut measures = VecDeque::new();
-    let mut skipped = 0;
+    let mut coverage = Coverage::default();
+    if root
+        .path
+        .ancestors()
+        .skip(1)
+        .any(|p| coverage.pinned_or_inaccessible(p))
+    {
+        return Ok(coverage);
+    }
     while let Some(dir) = queue.pop_front() {
         emit(Event::Visit(&dir))?;
         let mut batch = Vec::new();
         let mut found = Vec::new();
         let mut recovery = Vec::new();
-        if pinned(&dir) {
+        if coverage.pinned_or_inaccessible(&dir) {
             continue;
         }
-        let result = entries(root, &dir, &mut skipped, |path, meta| {
+        let result = entries(root, &dir, &mut coverage, |path, meta| {
             let age = meta.mtime().max(meta.atime());
             let days = if age > 0 {
                 now.saturating_sub(age as u64) / 86400
             } else {
                 0
             };
+            if path.file_name().is_some_and(|n| {
+                n.as_encoded_bytes().starts_with(b".fsgc-stage-")
+                    || n.as_encoded_bytes().starts_with(b".fsgc-venv-")
+                    || n.as_encoded_bytes().starts_with(b".fsgc-cache-")
+            }) {
+                return;
+            }
             if files::recovery_name(files::name(&path).as_os_str()) {
                 if meta.is_dir() {
                     recovery.push(path);
                 }
             } else if meta.is_dir() {
-                if path.ends_with(".git") {
+                if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    ["archive-v", "wheels-v", "sdists-v", "git-v"]
+                        .iter()
+                        .any(|prefix| {
+                            n.strip_prefix(prefix).is_some_and(|v| {
+                                !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())
+                            })
+                        })
+                }) && dir.join("CACHEDIR.TAG").is_file()
+                    || path.ends_with(".git")
+                    || path.ends_with("overlay2")
+                    || path.ends_with("io.containerd.snapshotter.v1.overlayfs")
+                {
                     return;
                 }
                 if let Some(kind) = family(&path, root) {
@@ -158,8 +217,13 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
                 });
             }
         });
-        if result.is_err() {
-            skipped += 1;
+        if let Err(e) = result {
+            if dir == root.path {
+                return Err(io::Error::other(format!(
+                    "cannot enumerate scan root {dir:?}: {e}"
+                )));
+            }
+            coverage.skip(&dir, e);
         }
         for path in recovery {
             emit(Event::Recovery(path))?;
@@ -169,31 +233,58 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
         }
         batch.sort_by_key(|i| std::cmp::Reverse(i.score()));
         if !batch.is_empty() && emit(Event::Batch(batch))? {
-            return Ok(skipped);
+            return Ok(coverage);
         }
     }
+    let mut ranked = Vec::new();
     for mut item in measures {
+        let mut linked = std::collections::HashMap::<(u64, u64), (u64, u64, u64)>::new();
+        let mut latest = crate::venv::project_time(&item.path).max(item.meta.mtime());
         let mut pending = vec![item.path.clone()];
         while let Some(path) = pending.pop() {
             emit(Event::Visit(&path))?;
-            if pinned(&path) {
+            if coverage.pinned_or_inaccessible(&path) {
                 continue;
             }
-            if entries(root, &path, &mut skipped, |p, m| {
+            if let Err(e) = entries(root, &path, &mut coverage, |p, m| {
+                latest = latest.max(m.mtime());
                 if m.is_dir() && !files::recovery_name(files::name(&p).as_os_str()) {
                     pending.push(p);
+                } else if m.is_file() && m.nlink() > 1 {
+                    let group = linked.entry((m.dev(), m.ino())).or_insert((
+                        0,
+                        m.nlink(),
+                        m.blocks().saturating_mul(512),
+                    ));
+                    group.0 += 1;
+                    group.1 = group.1.max(m.nlink());
                 } else {
                     item.blocks = item.blocks.saturating_add(allocated(&m));
                 }
-            })
-            .is_err()
-            {
-                skipped += 1;
+            }) {
+                coverage.skip(&path, e);
             }
         }
-        if emit(Event::Batch(vec![item]))? {
-            break;
+        for (observed, links, bytes) in linked.into_values() {
+            if observed == links {
+                item.blocks = item.blocks.saturating_add(bytes);
+            }
         }
+        if matches!(
+            item.kind,
+            "Python environment"
+                | crate::cargo_cache::DEPS
+                | crate::cargo_cache::INCREMENTAL
+                | crate::metadata_cache::UV
+                | crate::metadata_cache::MYPY
+        ) {
+            item.days = now.saturating_sub(latest.max(0) as u64) / 86400;
+        }
+        ranked.push(item);
     }
-    Ok(skipped)
+    ranked.sort_by(|a, b| b.score().cmp(&a.score()).then_with(|| a.path.cmp(&b.path)));
+    if !ranked.is_empty() {
+        emit(Event::Batch(ranked))?;
+    }
+    Ok(coverage)
 }

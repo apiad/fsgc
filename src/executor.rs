@@ -11,6 +11,7 @@ use std::{
 };
 
 pub struct Space {
+    pub blocks: u64,
     pub available: u64,
     pub unit: u64,
 }

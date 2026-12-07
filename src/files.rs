@@ -126,6 +126,7 @@ impl Root {
             return Err(io::Error::other("invalid filesystem capacity"));
         }
         Ok(crate::executor::Space {
+            blocks: stat.f_blocks,
             available: stat.f_bavail,
             unit: stat.f_frsize,
         })
@@ -249,12 +250,18 @@ pub fn open_entry(dir: &File, name: &Path) -> io::Result<File> {
 }
 
 pub fn open_directory(dir: &File) -> io::Result<File> {
-    open_at(
-        dir.as_raw_fd(),
-        Path::new("."),
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOATIME,
-        NO_XDEV | NO_SYMLINKS | BENEATH,
-    )
+    let open = |flags| {
+        open_at(
+            dir.as_raw_fd(),
+            Path::new("."),
+            libc::O_RDONLY | libc::O_DIRECTORY | flags,
+            NO_XDEV | NO_SYMLINKS | BENEATH,
+        )
+    };
+    match open(libc::O_NOATIME) {
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => open(0),
+        result => result,
+    }
 }
 
 // A directory cookie lets the scan release its descriptors while visiting deep children.
@@ -272,8 +279,12 @@ impl Entries {
     }
 
     pub fn next(&mut self) -> io::Result<Option<OsString>> {
+        Ok(self.next_with_type()?.map(|(name, _)| name))
+    }
+
+    pub fn next_with_type(&mut self) -> io::Result<Option<(OsString, u8)>> {
         loop {
-            let name = unsafe {
+            let (name, kind) = unsafe {
                 *libc::__errno_location() = 0;
                 let entry = libc::readdir(self.0);
                 if entry.is_null() {
@@ -284,10 +295,13 @@ impl Entries {
                         Err(e)
                     };
                 }
-                CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes()
+                (
+                    CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes(),
+                    (*entry).d_type,
+                )
             };
             if name != b"." && name != b".." {
-                return Ok(Some(OsString::from_vec(name.to_vec())));
+                return Ok(Some((OsString::from_vec(name.to_vec()), kind)));
             }
         }
     }
@@ -386,7 +400,7 @@ impl Drop for Lease<'_> {
     }
 }
 
-fn rename(from: &File, old: &Path, to: &File, new: &Path) -> io::Result<()> {
+pub(crate) fn rename(from: &File, old: &Path, to: &File, new: &Path) -> io::Result<()> {
     let old = CString::new(old.as_os_str().as_bytes())?;
     let new = CString::new(new.as_os_str().as_bytes())?;
     if unsafe {
@@ -651,6 +665,9 @@ fn quarantine_contents(dir: &File, record: &str, allow_staged: bool) -> io::Resu
 }
 
 pub fn recover(root: &Root, path: &Path) -> io::Result<&'static str> {
+    if pinned(path) {
+        return Ok("pinned recovery record retained");
+    }
     let parent = root.parent(path)?;
     let dir = open_entry(&parent, name(path))?;
     let meta = dir.metadata()?;
