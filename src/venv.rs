@@ -458,6 +458,29 @@ impl Inventory {
             uses_uv_lock,
         })
     }
+    pub fn empty_staging_copy(&self, p: &Path, meta: &fs::Metadata) -> bool {
+        let Some(dir) = p.parent() else { return false };
+        let Some(suffix) = dir
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|n| n.strip_prefix(".tmp"))
+        else {
+            return false;
+        };
+        let Some(canonical) = dir
+            .parent()
+            .zip(p.file_name())
+            .map(|(parent, name)| parent.join(name))
+        else {
+            return false;
+        };
+        meta.is_file()
+            && meta.len() == 0
+            && meta.nlink() == 1
+            && suffix.len() == 6
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            && self.expected.get(&canonical).is_some_and(Option::is_some)
+    }
     pub fn generated(&self, p: &Path) -> bool {
         if self.expected.contains_key(p) {
             return true;

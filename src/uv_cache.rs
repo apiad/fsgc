@@ -198,7 +198,36 @@ pub fn lock(root: &Root, item: &Item, env: &Root) -> io::Result<Vec<fs::File>> {
             "detached cache ownership, permissions, or markers changed",
         ));
     }
-    crate::metadata_cache::locks(crate::metadata_cache::UV, &dir)
+    let mut locks = crate::metadata_cache::locks(crate::metadata_cache::UV, &dir)?;
+    let prefix = Path::new("sdists-v9/path");
+    let bucket = match env.entry(&env.path.join(prefix)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(locks),
+        result => result?,
+    };
+    let mut entries = Entries::open(&bucket)?;
+    while let Some(name) = entries.next()? {
+        let rel = prefix.join(name).join(".lock");
+        if !sdist_lock(&rel) {
+            continue;
+        }
+        let parent = env.parent(&env.path.join(&rel))?;
+        match crate::metadata_cache::locks(crate::metadata_cache::UV, &parent) {
+            Ok(mut held) => locks.append(&mut held),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(locks)
+}
+pub fn sdist_lock(rel: &Path) -> bool {
+    rel.starts_with("sdists-v9/path")
+        && rel.components().count() == 4
+        && rel.ends_with(".lock")
+        && rel
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 pub fn internal_link(cache: &Path, rel: &Path, target: &Path) -> io::Result<()> {
     let dst = cache
@@ -366,6 +395,24 @@ mod tests {
         symlink("../archive-v0/wheel", cache.join("wheels-v6/index")).unwrap();
         let root = Root::open_no_symlinks(scratch.path()).unwrap();
         assert!(kind(&root, &cache));
+        let entry = cache.join("sdists-v9/path/0123456789abcdef");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join(".lock"), b"").unwrap();
+        let store = Root::open_no_symlinks(&cache).unwrap();
+        let item = Item {
+            path: cache.clone(),
+            kind: KIND,
+            meta: fs::metadata(&cache).unwrap(),
+            days: 30,
+            blocks: 2 << 20,
+            keeper: None,
+        };
+        let held =
+            crate::metadata_cache::locks(crate::metadata_cache::UV, &root.entry(&entry).unwrap())
+                .unwrap();
+        assert!(lock(&root, &item, &store).is_err());
+        drop(held);
+        assert_eq!(lock(&root, &item, &store).unwrap().len(), 2);
         let survey = || {
             let mut links = Links::new();
             collect(&root, &BTreeSet::new(), &mut links).unwrap();

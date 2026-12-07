@@ -43,7 +43,12 @@ fn digest(mut f: impl Read) -> io::Result<Vec<u8>> {
     io::copy(&mut f, &mut sha)?;
     Ok(sha.finalize().to_vec())
 }
-fn snapshot(env: &Root, inv: Option<&Inventory>, kind: &str) -> io::Result<Manifest> {
+fn snapshot(
+    env: &Root,
+    inv: Option<&Inventory>,
+    kind: &str,
+    held_locks: &BTreeSet<(u64, u64)>,
+) -> io::Result<Manifest> {
     let mut manifest = Manifest::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(rel) = pending.pop() {
@@ -55,14 +60,18 @@ fn snapshot(env: &Root, inv: Option<&Inventory>, kind: &str) -> io::Result<Manif
             let meta = fs::symlink_metadata(&anchored)?;
             // uv creates this empty coordination file with mode 0666. The
             // transaction already holds its exclusive flock.
-            let uv_lock = (inv.is_some_and(|i| i.uses_uv_lock) || kind == uv_cache::KIND)
-                && path == Path::new(".lock")
+            let uv_control = ((inv.is_some_and(|i| i.uses_uv_lock) || kind == uv_cache::KIND)
+                && path == Path::new(".lock"))
+                || (kind == uv_cache::KIND && uv_cache::sdist_lock(&path));
+            let uv_lock = uv_control
+                && held_locks.contains(&(meta.dev(), meta.ino()))
                 && meta.is_file()
                 && meta.len() == 0
                 && meta.nlink() == 1;
-            if (kind == uv_cache::KIND
-                && !uv_cache::recognized(&path, meta.is_dir())
-                && !uv_cache::sdist_boundary(&path, &meta))
+            if (uv_control && !uv_lock)
+                || (kind == uv_cache::KIND
+                    && !uv_cache::recognized(&path, meta.is_dir())
+                    && !uv_cache::sdist_boundary(&path, &meta))
                 || name == ".fsgc-pin"
                 || meta.uid() != unsafe { libc::geteuid() }
                 || meta.gid() != unsafe { libc::getegid() }
@@ -88,7 +97,7 @@ fn snapshot(env: &Root, inv: Option<&Inventory>, kind: &str) -> io::Result<Manif
                             && meta.is_file()
                             || kind == uv_cache::KIND
                     },
-                    |i| i.generated(&path),
+                    |i| i.generated(&path) || i.empty_staging_copy(&path, &meta),
                 ) {
                     return Err(refuse(format!("outside package inventory: {path:?}")));
                 }
@@ -106,6 +115,16 @@ fn snapshot(env: &Root, inv: Option<&Inventory>, kind: &str) -> io::Result<Manif
                     let f = files::open_regular(&dir, Path::new(&name), false)?;
                     if !unchanged(&meta, &f.metadata()?) {
                         return Err(refuse("installation changed during inventory"));
+                    }
+                    if kind == cargo_cache::DEPS && cargo_cache::staged_rmeta(&path) {
+                        use std::os::unix::fs::FileExt;
+                        let mut header = [0; 8];
+                        f.read_exact_at(&mut header, 0)?;
+                        if header != *b"rust\0\0\0\x0a" {
+                            return Err(refuse(format!(
+                                "unrecognized compiler metadata: {path:?}"
+                            )));
+                        }
                     }
                     let value = digest(&f)?;
                     if inv
@@ -337,7 +356,7 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
     }
     let activity = if uv { item.path.as_path() } else { project };
     venv::idle(activity)?;
-    let _locks = if cargo {
+    let locks = if cargo {
         if cargo_cache::kind(root, &item.path) != Some(item.kind) {
             return Err(refuse("Cargo cache markers changed"));
         }
@@ -362,10 +381,14 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
         }
     };
     let inventory = (!cache).then(|| Inventory::load(root, item)).transpose()?;
-    if inventory.as_ref().is_some_and(|i| i.uses_uv_lock) && _locks.is_empty() {
+    if inventory.as_ref().is_some_and(|i| i.uses_uv_lock) && locks.is_empty() {
         return Err(refuse("missing uv environment lock"));
     }
-    let manifest = snapshot(&env, inventory.as_ref(), item.kind)?;
+    let held_locks = locks
+        .iter()
+        .map(|f| f.metadata().map(|m| (m.dev(), m.ino())))
+        .collect::<io::Result<BTreeSet<_>>>()?;
+    let manifest = snapshot(&env, inventory.as_ref(), item.kind, &held_locks)?;
     if uv {
         uv_cache::check_consumers(&item.path)?;
         for (rel, member) in &manifest {
@@ -467,7 +490,7 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
             inventory.verify_sources()?;
         }
         venv::idle(if uv { &staged.path } else { project })?;
-        let check = snapshot(&staged, inventory.as_ref(), item.kind)?;
+        let check = snapshot(&staged, inventory.as_ref(), item.kind, &held_locks)?;
         if pinned(&item.path)
             || check.len() != manifest.len()
             || !manifest.iter().all(|(p, m)| {

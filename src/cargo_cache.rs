@@ -29,11 +29,25 @@ pub fn candidate(item: &Item) -> bool {
     matches!(item.kind, DEPS | INCREMENTAL) && item.days > 0 && item.blocks > 0
 }
 
+pub fn staged_rmeta(path: &Path) -> bool {
+    path.components().count() == 2
+        && path.ends_with("full.rmeta")
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("rmeta"))
+            .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 pub fn generated(kind: &str, path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     if kind == DEPS {
+        if staged_rmeta(path) {
+            return true;
+        }
         let stem = name.split('.').next().unwrap_or("");
         return path.components().count() == 1
             && stem.rsplit_once('-').is_some_and(|(prefix, hash)| {

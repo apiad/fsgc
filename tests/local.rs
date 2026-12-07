@@ -306,6 +306,12 @@ fn cargo_cache_keeps_unknown_files_and_restores_a_verified_build_artifact() {
         "{output}"
     );
     fs::remove_file(deps.join("experiment.notes")).unwrap();
+    let staged = deps.join("rmetaAbc123/full.rmeta");
+    fs::create_dir(staged.parent().unwrap()).unwrap();
+    fs::write(&staged, b"personal notes").unwrap();
+    age_tree(&target, 10);
+    assert!(run(tmp.path(), &["--auto", "1b"]).contains("unrecognized compiler metadata"));
+    fs::write(&staged, b"rust\0\0\0\x0aartifact").unwrap();
     age_tree(&target, 10);
     let output = run(tmp.path(), &["--auto", "1b"]);
     assert!(!deps.exists() && output.contains("Removed"), "{output}");
@@ -321,6 +327,7 @@ fn cargo_cache_keeps_unknown_files_and_restores_a_verified_build_artifact() {
     .unpack(&profile)
     .unwrap();
     assert_eq!(fs::read(deps.join(artifact)).unwrap(), bytes);
+    assert_eq!(fs::read(staged).unwrap(), b"rust\0\0\0\x0aartifact");
     use std::os::unix::fs::MetadataExt;
     assert_eq!(
         fs::metadata(deps.join(artifact)).unwrap().ino(),
@@ -525,4 +532,25 @@ fn old_standalone_environment_needs_a_conventional_path_and_no_tool_receipt() {
     age_tree(&project, 35);
     let old = auto_env(tmp.path(), &project);
     assert!(!venv.exists() && old.contains("Removed"), "{old}");
+}
+
+#[test]
+fn empty_installer_staging_entry_needs_a_signed_sibling() {
+    let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let project = environment(tmp.path(), "installer", 30, 2 << 20);
+    let staging = project.join(".venv/lib/python3.13/site-packages/.tmpAb123C");
+    fs::create_dir(&staging).unwrap();
+    let unknown = staging.join("notes");
+    fs::write(&unknown, b"").unwrap();
+    age_tree(&project, 30);
+    assert!(auto_env(tmp.path(), &project).contains("outside package inventory"));
+    fs::remove_file(unknown).unwrap();
+    let partial = staging.join("demo.py");
+    fs::write(&partial, b"changed").unwrap();
+    age_tree(&project, 30);
+    assert!(auto_env(tmp.path(), &project).contains("outside package inventory"));
+    fs::write(&partial, b"").unwrap();
+    age_tree(&project, 30);
+    assert!(auto_env(tmp.path(), &project).contains("Removed"));
 }
