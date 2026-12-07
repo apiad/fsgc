@@ -89,7 +89,11 @@ fn allowed(i: &Item) -> bool {
         || uv_cache::candidate(i)
         || (i.keeper.is_some() && i.days >= 30 && i.blocks > 0)
 }
-fn clean(root: &Root, item: &Item, log: &File) -> io::Result<u64> {
+enum Outcome {
+    Removed(u64),
+    Kept(String),
+}
+fn clean(root: &Root, item: &Item, log: &File) -> io::Result<Outcome> {
     let before = root.space()?.bytes();
     let attempt = Attempt {
         audit: log,
@@ -128,12 +132,12 @@ fn clean(root: &Root, item: &Item, log: &File) -> io::Result<u64> {
                 retained,
                 size(credit)
             );
-            Ok(credit)
+            Ok(Outcome::Removed(credit))
         }
         Err(e) if attempt.fatal.get() || attempt.committed.get() => Err(e),
         Err(e) => {
             println!("Kept {:?} · {e}", item.path);
-            Ok(0)
+            Ok(Outcome::Kept(e.to_string()))
         }
     }
 }
@@ -158,7 +162,8 @@ fn run(args: Args) -> io::Result<()> {
     let mut last = Instant::now();
     let mut recent = std::collections::VecDeque::new();
     let mut pending_recovery = false;
-    let skipped = discovery::scan(&root, |event| {
+    let mut largest = Vec::new();
+    let coverage = discovery::scan(&root, |event| {
         match event {
             Event::Visit(path) => {
                 visited += 1;
@@ -208,8 +213,14 @@ fn run(args: Args) -> io::Result<()> {
             Event::Batch(batch) => {
                 if let (Some(goal), Some(log)) = (goal, &audit) {
                     for item in batch {
-                        if allowed(&item) {
-                            credited = credited.saturating_add(clean(&root, &item, log)?);
+                        let reason = if allowed(&item) {
+                            match clean(&root, &item, log)? {
+                                Outcome::Removed(n) => {
+                                    credited = credited.saturating_add(n);
+                                    None
+                                }
+                                Outcome::Kept(why) => Some(why),
+                            }
                         } else {
                             println!(
                                 "Review {:?} · {} · {} · {} days · {} allocated bytes",
@@ -219,6 +230,14 @@ fn run(args: Args) -> io::Result<()> {
                                 item.days,
                                 item.blocks
                             );
+                            Some(format!("{}: review only", item.kind))
+                        };
+                        if let Some(why) = reason
+                            && item.blocks > 0
+                        {
+                            largest.push((item.blocks, item.path, why));
+                            largest.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                            largest.truncate(5);
                         }
                         if credited >= goal
                             && root.space()?.bytes().saturating_sub(space.bytes())
@@ -234,12 +253,25 @@ fn run(args: Args) -> io::Result<()> {
         }
         Ok(false)
     })?;
+    let skipped = coverage.skipped;
+    let coverage_note = || {
+        if let Some((path, error)) = &coverage.first_error {
+            println!("First skipped entry {path:?} · {error}");
+        }
+    };
     if let Some(goal) = goal {
         let net = root.space()?.bytes().saturating_sub(space.bytes());
         credited = u64::try_from(u128::from(credited).min(net)).unwrap_or(u64::MAX);
         println!(
             "{visited} directories visited · {skipped} entries skipped · {credited} bytes credited"
         );
+        coverage_note();
+        if credited < goal && !largest.is_empty() {
+            println!("Largest retained candidates (allocated bytes before recovery costs)");
+            for (bytes, path, reason) in largest {
+                println!("  {bytes} bytes · {path:?} · {reason}");
+            }
+        }
         println!(
             "Requested {} · measured {} · remaining {} ({} bytes)",
             size(goal),
@@ -253,6 +285,7 @@ fn run(args: Args) -> io::Result<()> {
             print!("\x1b[2J\x1b[H");
         }
         println!("fsgc  /  Review\n{visited} directories · {skipped} skipped");
+        coverage_note();
         for (n, i) in items.iter().enumerate() {
             println!(
                 "{:>3}  {:>10}  {}  {:?}  · {} days · {}",

@@ -85,6 +85,9 @@ fn offline_project_review_and_verified_downloads() {
         "{output}"
     );
     assert_eq!(fs::read(keeper).unwrap(), data);
+    let (_, retained) = output.split_once("Largest retained candidates").unwrap();
+    assert!(retained.contains("report (2).bin") && retained.contains("contents differ"));
+    assert!(!retained.contains("report (1).bin"));
     assert!(
         output.contains("contents differ") && output.contains("remaining"),
         "{output}"

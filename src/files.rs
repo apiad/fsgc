@@ -665,6 +665,9 @@ fn quarantine_contents(dir: &File, record: &str, allow_staged: bool) -> io::Resu
 }
 
 pub fn recover(root: &Root, path: &Path) -> io::Result<&'static str> {
+    if pinned(path) {
+        return Ok("pinned recovery record retained");
+    }
     let parent = root.parent(path)?;
     let dir = open_entry(&parent, name(path))?;
     let meta = dir.metadata()?;

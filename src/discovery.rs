@@ -19,15 +19,22 @@ impl Item {
         u128::from(self.blocks) * u128::from(self.days)
     }
 }
-pub fn pinned(path: &Path) -> bool {
-    path.ancestors()
-        .any(|dir| match fs::symlink_metadata(dir.join(".fsgc-pin")) {
-            Ok(_) => true,
-            Err(e) => !matches!(
+fn direct_pin(dir: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(dir.join(".fsgc-pin")) {
+        Ok(_) => Ok(true),
+        Err(e)
+            if matches!(
                 e.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ),
-        })
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+pub fn pinned(path: &Path) -> bool {
+    path.ancestors().any(|dir| direct_pin(dir).unwrap_or(true))
 }
 pub fn allocated(meta: &Metadata) -> u64 {
     if meta.is_file() && meta.nlink() == 1 {
@@ -80,10 +87,29 @@ pub enum Event<'a> {
     Batch(Vec<Item>),
     Recovery(PathBuf),
 }
+#[derive(Default)]
+pub struct Coverage {
+    pub skipped: usize,
+    pub first_error: Option<(PathBuf, io::Error)>,
+}
+impl Coverage {
+    fn skip(&mut self, path: &Path, e: io::Error) {
+        self.skipped += 1;
+        if self.first_error.is_none() {
+            self.first_error = Some((path.to_owned(), e));
+        }
+    }
+    fn pinned_or_inaccessible(&mut self, path: &Path) -> bool {
+        direct_pin(path).unwrap_or_else(|e| {
+            self.skip(path, e);
+            true
+        })
+    }
+}
 fn entries(
     root: &Root,
     path: &Path,
-    skipped: &mut usize,
+    coverage: &mut Coverage,
     mut handle: impl FnMut(PathBuf, Metadata),
 ) -> io::Result<()> {
     let dir = root.entry(path)?;
@@ -92,28 +118,36 @@ fn entries(
         match files::open_entry(&dir, Path::new(&name)).and_then(|f| f.metadata()) {
             Ok(meta) => handle(path.join(name), meta),
             Err(e) if matches!(e.raw_os_error(), Some(libc::EXDEV | libc::ELOOP)) => (),
-            Err(_) => *skipped += 1,
+            Err(e) => coverage.skip(&path.join(name), e),
         }
     }
     Ok(())
 }
-pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io::Result<usize> {
+pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io::Result<Coverage> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_secs();
     let mut queue = VecDeque::from([root.path.clone()]);
     let mut measures = VecDeque::new();
-    let mut skipped = 0;
+    let mut coverage = Coverage::default();
+    if root
+        .path
+        .ancestors()
+        .skip(1)
+        .any(|p| coverage.pinned_or_inaccessible(p))
+    {
+        return Ok(coverage);
+    }
     while let Some(dir) = queue.pop_front() {
         emit(Event::Visit(&dir))?;
         let mut batch = Vec::new();
         let mut found = Vec::new();
         let mut recovery = Vec::new();
-        if pinned(&dir) {
+        if coverage.pinned_or_inaccessible(&dir) {
             continue;
         }
-        let result = entries(root, &dir, &mut skipped, |path, meta| {
+        let result = entries(root, &dir, &mut coverage, |path, meta| {
             let age = meta.mtime().max(meta.atime());
             let days = if age > 0 {
                 now.saturating_sub(age as u64) / 86400
@@ -180,7 +214,7 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
                     "cannot enumerate scan root {dir:?}: {e}"
                 )));
             }
-            skipped += 1;
+            coverage.skip(&dir, e);
         }
         for path in recovery {
             emit(Event::Recovery(path))?;
@@ -190,7 +224,7 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
         }
         batch.sort_by_key(|i| std::cmp::Reverse(i.score()));
         if !batch.is_empty() && emit(Event::Batch(batch))? {
-            return Ok(skipped);
+            return Ok(coverage);
         }
     }
     let mut ranked = Vec::new();
@@ -205,10 +239,10 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
         let mut pending = vec![item.path.clone()];
         while let Some(path) = pending.pop() {
             emit(Event::Visit(&path))?;
-            if pinned(&path) {
+            if coverage.pinned_or_inaccessible(&path) {
                 continue;
             }
-            if entries(root, &path, &mut skipped, |p, m| {
+            if let Err(e) = entries(root, &path, &mut coverage, |p, m| {
                 latest = latest.max(m.mtime());
                 if m.is_dir() && !files::recovery_name(files::name(&p).as_os_str()) {
                     pending.push(p);
@@ -223,10 +257,8 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
                 } else {
                     item.blocks = item.blocks.saturating_add(allocated(&m));
                 }
-            })
-            .is_err()
-            {
-                skipped += 1;
+            }) {
+                coverage.skip(&path, e);
             }
         }
         for (observed, links, bytes) in linked.into_values() {
@@ -251,5 +283,5 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
     if !ranked.is_empty() {
         emit(Event::Batch(ranked))?;
     }
-    Ok(skipped)
+    Ok(coverage)
 }
