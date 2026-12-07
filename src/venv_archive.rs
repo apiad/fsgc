@@ -3,7 +3,7 @@ use crate::{
     discovery::{Item, pinned},
     executor::Attempt,
     files::{self, Lease, Root},
-    metadata_cache,
+    metadata_cache, uv_cache,
     venv::{self, Inventory, refuse},
 };
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -55,12 +55,13 @@ fn snapshot(env: &Root, inv: Option<&Inventory>, kind: &str) -> io::Result<Manif
             let meta = fs::symlink_metadata(&anchored)?;
             // uv creates this empty coordination file with mode 0666. The
             // transaction already holds its exclusive flock.
-            let uv_lock = inv.is_some_and(|i| i.uses_uv_lock)
+            let uv_lock = (inv.is_some_and(|i| i.uses_uv_lock) || kind == uv_cache::KIND)
                 && path == Path::new(".lock")
                 && meta.is_file()
                 && meta.len() == 0
                 && meta.nlink() == 1;
-            if name == ".fsgc-pin"
+            if (kind == uv_cache::KIND && !uv_cache::recognized(&path, meta.is_dir()))
+                || name == ".fsgc-pin"
                 || meta.uid() != unsafe { libc::geteuid() }
                 || meta.gid() != unsafe { libc::getegid() }
                 || meta.mode() & 0o7000 != 0
@@ -83,6 +84,7 @@ fn snapshot(env: &Root, inv: Option<&Inventory>, kind: &str) -> io::Result<Manif
                         (cargo_cache::generated(kind, &path)
                             || metadata_cache::generated(kind, &path))
                             && meta.is_file()
+                            || kind == uv_cache::KIND
                     },
                     |i| i.generated(&path),
                 ) {
@@ -312,13 +314,17 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
     let project = item.path.parent().unwrap();
     let cargo = cargo_cache::candidate(item);
     let metadata_cache = metadata_cache::candidate(item);
-    let cache = cargo || metadata_cache;
+    let uv = uv_cache::candidate(item);
+    let cache = cargo || metadata_cache || uv;
     if !(venv::candidate(item) || cache) || pinned(&item.path) {
         return Err(refuse("pinned or outside a disposable worktree"));
     }
     let parent = root.parent(&item.path)?;
     let parent_meta = parent.metadata()?;
-    if parent_meta.uid() != unsafe { libc::geteuid() } || parent_meta.mode() & 0o022 != 0 {
+    let sticky = uv && parent_meta.uid() == 0 && parent_meta.mode() & libc::S_ISVTX != 0;
+    if !sticky
+        && (parent_meta.uid() != unsafe { libc::geteuid() } || parent_meta.mode() & 0o022 != 0)
+    {
         return Err(refuse("worktree has other writers"));
     }
     let env = Root::open_no_symlinks(&item.path)?;
@@ -327,12 +333,15 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
     {
         return Err(refuse("environment identity or mount changed"));
     }
-    venv::idle(project)?;
+    let activity = if uv { item.path.as_path() } else { project };
+    venv::idle(activity)?;
     let _locks = if cargo {
         if cargo_cache::kind(root, &item.path) != Some(item.kind) {
             return Err(refuse("Cargo cache markers changed"));
         }
         cargo_cache::lock_profile(&parent)?
+    } else if uv {
+        uv_cache::lock(root, item, &env)?
     } else if metadata_cache {
         if metadata_cache::kind(root, &item.path) != Some(item.kind) {
             return Err(refuse("metadata cache markers changed"));
@@ -355,6 +364,14 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
         return Err(refuse("missing uv environment lock"));
     }
     let manifest = snapshot(&env, inventory.as_ref(), item.kind)?;
+    if uv {
+        uv_cache::check_consumers(&item.path)?;
+        for (rel, member) in &manifest {
+            if let Some(target) = &member.target {
+                uv_cache::internal_link(&item.path, rel, target)?;
+            }
+        }
+    }
     // Keep recovery outside the Cargo target so cargo clean cannot erase it.
     let store = if cargo {
         project
@@ -415,7 +432,7 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
     files::sync_directory(&dir)?;
     files::sync_directory(&store_parent)?;
     files::sync_directory(&parent)?;
-    venv::idle(project)?;
+    venv::idle(activity)?;
     if pinned(&item.path)
         || !root.still_at(&item.path, &parent)?
         || !files::same_inode(&item.meta, &root.entry(&item.path)?.metadata()?)
@@ -445,7 +462,7 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
         if let Some(inventory) = &inventory {
             inventory.verify_sources()?;
         }
-        venv::idle(project)?;
+        venv::idle(if uv { &staged.path } else { project })?;
         let check = snapshot(&staged, inventory.as_ref(), item.kind)?;
         if pinned(&item.path)
             || check.len() != manifest.len()

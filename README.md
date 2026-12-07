@@ -87,3 +87,9 @@ files remain independent. fsgc also recognizes signed mypy type-checker
 caches and uv's serialized public registry index. Unknown entries hold
 the whole candidate for review. Wheel archives and their lookup links stay
 in place when fsgc compacts a uv metadata index.
+
+A detached uv cache can qualify after one idle day when its cache tag, wheel
+index, archive directory and lock identify it. fsgc checks local filesystem
+symlinks and mount aliases for consumers, takes the uv lock and verifies an
+offline recovery archive. Configured caches, Git stores, pinned directories,
+external consumers and incomplete reference surveys keep the cache in place.

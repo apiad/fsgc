@@ -56,6 +56,8 @@ fn family(path: &Path, root: &Root) -> Option<&'static str> {
         && root.entry(&path.parent()?.join("package.json")).is_ok()
     {
         Some("Node dependencies")
+    } else if crate::uv_cache::kind(root, path) {
+        Some(crate::uv_cache::KIND)
     } else if let Some(kind) = crate::metadata_cache::kind(root, path) {
         Some(kind)
     } else if path.ends_with(".npm/_cacache") {
@@ -234,6 +236,7 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
                 | crate::cargo_cache::INCREMENTAL
                 | crate::metadata_cache::UV
                 | crate::metadata_cache::MYPY
+                | crate::uv_cache::KIND
         ) {
             item.days = now.saturating_sub(latest.max(0) as u64) / 86400;
         }

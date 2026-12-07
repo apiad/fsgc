@@ -279,8 +279,12 @@ impl Entries {
     }
 
     pub fn next(&mut self) -> io::Result<Option<OsString>> {
+        Ok(self.next_with_type()?.map(|(name, _)| name))
+    }
+
+    pub fn next_with_type(&mut self) -> io::Result<Option<(OsString, u8)>> {
         loop {
-            let name = unsafe {
+            let (name, kind) = unsafe {
                 *libc::__errno_location() = 0;
                 let entry = libc::readdir(self.0);
                 if entry.is_null() {
@@ -291,10 +295,13 @@ impl Entries {
                         Err(e)
                     };
                 }
-                CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes()
+                (
+                    CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes(),
+                    (*entry).d_type,
+                )
             };
             if name != b"." && name != b".." {
-                return Ok(Some(OsString::from_vec(name.to_vec())));
+                return Ok(Some((OsString::from_vec(name.to_vec()), kind)));
             }
         }
     }
