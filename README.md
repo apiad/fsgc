@@ -49,7 +49,7 @@ line prints the retained archive path. With the original project directory
 as your working directory and its `.venv` path vacant, restore offline:
 
 ```bash
-tar -xzf .fsgc-venv-EXAMPLE/environment.tar.gz
+tar -xpzf .fsgc-venv-EXAMPLE/environment.tar.gz
 ```
 
 If cleanup is interrupted after staging, preserve the archive and inspect the

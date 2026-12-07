@@ -415,7 +415,7 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
         let mut recipe = File::create_new(files::fd_path(&dir).join("RESTORE.txt"))?;
         writeln!(
             recipe,
-            "Original directory: {:?}\n\nWith the original path vacant, copy the retained directory (preserving hard links and modes) to that original path. Then extract private-files.tar.gz into the original parent {:?}. Keep both recovery components. If cleanup was interrupted before finalization, the retained directory is named staged.",
+            "Original directory: {:?}\n\nWith the original path vacant, copy the retained directory (preserving hard links and modes) to that original path. Then extract private-files.tar.gz with tar -xpzf in the original parent {:?}. Keep both recovery components. If cleanup was interrupted before finalization, the retained directory is named staged.",
             item.path, project
         )?;
         recipe.sync_all()?;
@@ -448,7 +448,9 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
             store.join(&name).join("RESTORE.txt")
         ))?;
     } else {
-        attempt.begin(&format!("extract {recovery:?} into {project:?}"))?;
+        attempt.begin(&format!(
+            "extract {recovery:?} into {project:?} with tar -xpzf to preserve modes"
+        ))?;
     }
     // Keep the verified recovery copy across interruption from this point on.
     let _retained = scratch.keep();
