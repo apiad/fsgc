@@ -499,3 +499,27 @@ fn shared_payload_survives_eviction_of_its_external_cache_name() {
         vec![7; 1 << 20]
     );
 }
+
+#[test]
+fn old_standalone_environment_needs_a_conventional_path_and_no_tool_receipt() {
+    let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    let original = environment(tmp.path(), "scratch", 35, 2 << 20);
+    let project = tmp.path().join("experiment");
+    fs::rename(original, &project).unwrap();
+    for marker in ["pyproject.toml", "uv.lock"] {
+        fs::remove_file(project.join(marker)).unwrap();
+    }
+    let venv = project.join(".venv");
+    age_tree(&project, 29);
+    let young = auto_env(tmp.path(), &project);
+    assert!(venv.is_dir() && !young.contains("Removed"), "{young}");
+    fs::write(venv.join("uv-receipt.toml"), "managed tool").unwrap();
+    age_tree(&project, 35);
+    let managed = auto_env(tmp.path(), &project);
+    assert!(venv.is_dir() && !managed.contains("Removed"), "{managed}");
+    fs::remove_file(venv.join("uv-receipt.toml")).unwrap();
+    age_tree(&project, 35);
+    let old = auto_env(tmp.path(), &project);
+    assert!(!venv.exists() && old.contains("Removed"), "{old}");
+}

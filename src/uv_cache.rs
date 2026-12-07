@@ -337,6 +337,12 @@ pub fn check_consumers(cache: &Path) -> io::Result<()> {
     survey.check(cache, &configured)
 }
 
+// uv writes an empty .git file at the top of the sdist bucket to stop Git's
+// upward repository search. A checkout or worktree pointer has other evidence.
+pub fn sdist_boundary(path: &Path, meta: &fs::Metadata) -> bool {
+    path == Path::new("sdists-v9/.git") && meta.is_file() && meta.len() == 0 && meta.nlink() == 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +395,12 @@ mod tests {
         assert!(survey().check(&cache, &[]).is_err());
         fs::create_dir(cache.join("git-v0")).unwrap();
         assert!(!kind(&root, &cache));
+        let sentinel = scratch.path().join("sentinel");
+        fs::write(&sentinel, b"").unwrap();
+        let rel = Path::new("sdists-v9/.git");
+        assert!(sdist_boundary(rel, &sentinel.metadata().unwrap()));
+        fs::write(&sentinel, b"gitdir: elsewhere").unwrap();
+        assert!(!sdist_boundary(rel, &sentinel.metadata().unwrap()));
         assert!(!recognized(Path::new("sdists-v9/project/.git"), true));
         assert!(!recognized(Path::new("archive-v0/pkg/.fsgc-pin"), false));
     }

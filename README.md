@@ -93,3 +93,12 @@ index, archive directory and lock identify it. fsgc checks local filesystem
 symlinks and mount aliases for consumers, takes the uv lock and verifies an
 offline recovery archive. Configured caches, Git stores, pinned directories,
 external consumers and incomplete reference surveys keep the cache in place.
+
+Nested packages in a registered linked Git worktree inherit its scratch scope.
+fsgc checks the registration backlink. A conventional standalone venv under a
+home or mounted data directory can qualify after 30 days when its parent has
+no project manifest or uv lock. Managed tool stores stay outside this rule.
+The installed-file inventory, interpreter, activity and recovery checks still
+apply. For detached uv stores, age comes from the newest remaining bucket,
+file or project marker. Compacting an old index therefore does not mark its
+sibling packages as recently used.

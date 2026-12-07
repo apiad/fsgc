@@ -196,7 +196,12 @@ pub fn scan(root: &Root, mut emit: impl FnMut(Event) -> io::Result<bool>) -> io:
     let mut ranked = Vec::new();
     for mut item in measures {
         let mut linked = std::collections::HashMap::<(u64, u64), (u64, u64, u64)>::new();
-        let mut latest = item.meta.mtime().max(crate::venv::project_time(&item.path));
+        // Removing a registry bucket changes the store directory mtime. The
+        // remaining cache entries and project markers supply its activity evidence.
+        let mut latest = crate::venv::project_time(&item.path);
+        if item.kind != crate::uv_cache::KIND {
+            latest = latest.max(item.meta.mtime());
+        }
         let mut pending = vec![item.path.clone()];
         while let Some(path) = pending.pop() {
             emit(Event::Visit(&path))?;

@@ -60,7 +60,9 @@ fn snapshot(env: &Root, inv: Option<&Inventory>, kind: &str) -> io::Result<Manif
                 && meta.is_file()
                 && meta.len() == 0
                 && meta.nlink() == 1;
-            if (kind == uv_cache::KIND && !uv_cache::recognized(&path, meta.is_dir()))
+            if (kind == uv_cache::KIND
+                && !uv_cache::recognized(&path, meta.is_dir())
+                && !uv_cache::sdist_boundary(&path, &meta))
                 || name == ".fsgc-pin"
                 || meta.uid() != unsafe { libc::geteuid() }
                 || meta.gid() != unsafe { libc::getegid() }

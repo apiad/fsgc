@@ -21,26 +21,83 @@ pub fn scope(path: &Path) -> bool {
     let Some(project) = path.parent() else {
         return false;
     };
-    fs::read_to_string(project.join(".git")).is_ok_and(|s| {
-        s.strip_prefix("gitdir: ")
-            .is_some_and(|p| project.join(p.trim()).is_dir())
-    }) || project.components().any(|c| {
-        matches!(
-            c.as_os_str().to_str(),
-            Some(".playground" | ".worktrees" | "worktrees")
-        )
-    }) || project.starts_with("/tmp")
+    linked_worktree(project)
+        || project.components().any(|c| {
+            matches!(
+                c.as_os_str().to_str(),
+                Some(".playground" | ".worktrees" | "worktrees")
+            )
+        })
+        || project.starts_with("/tmp")
         || project.starts_with("/var/tmp")
         || ((project.starts_with("/mnt") || project.starts_with("/media"))
             && project
                 .components()
                 .any(|c| matches!(c.as_os_str().to_str(), Some("tmp" | "venvs" | "playground"))))
 }
+fn linked_worktree(project: &Path) -> bool {
+    for parent in project.ancestors() {
+        let marker = parent.join(".git");
+        match fs::symlink_metadata(&marker) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Ok(m) if m.is_file() && m.len() <= 4096 => {
+                let Ok(pointer) = fs::read_to_string(&marker) else {
+                    return false;
+                };
+                let Some(admin) = pointer.trim_end().strip_prefix("gitdir: ") else {
+                    return false;
+                };
+                let admin = parent.join(admin);
+                let Ok(back) = fs::read_to_string(admin.join("gitdir")) else {
+                    return false;
+                };
+                return admin.join("commondir").is_file()
+                    && fs::canonicalize(admin.join(back.trim_end())).is_ok_and(|p| p == marker);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn standalone(item: &Item) -> bool {
+    let path = &item.path;
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let conventional = name == ".venv"
+        || name == "venv"
+        || name.starts_with(".venv-")
+        || name.starts_with("venv-")
+        || name.ends_with("-venv");
+    item.days >= 30
+        && conventional
+        && (path.starts_with("/mnt")
+            || path.starts_with("/media")
+            || home().is_ok_and(|h| path.starts_with(h)))
+        && !path.components().any(|c| {
+            matches!(
+                c.as_os_str().to_str(),
+                Some(".local" | ".cache" | ".config" | "tools" | "uv-tools" | "pipx")
+            )
+        })
+        && [
+            path.join("uv-receipt.toml"),
+            parent.join("uv.lock"),
+            parent.join("pyproject.toml"),
+        ]
+        .iter()
+        .all(|p| p.try_exists().is_ok_and(|x| !x))
+}
+
 pub fn candidate(item: &Item) -> bool {
     if item.kind != "Python environment" || item.blocks == 0 || item.days == 0 {
         return false;
     }
-    if scope(&item.path) {
+    if scope(&item.path) || standalone(item) {
         return true;
     }
     let Some(project) = item.path.parent() else {
@@ -269,7 +326,7 @@ impl Inventory {
             }
             Err(e)
                 if e.kind() == io::ErrorKind::NotFound
-                    && scope(&item.path)
+                    && (scope(&item.path) || standalone(item))
                     && !project.join("pyproject.toml").try_exists()? =>
             {
                 None
@@ -455,5 +512,29 @@ impl Inventory {
                     p.file_name().and_then(OsStr::to_str),
                     Some("_virtualenv.py" | "_virtualenv.pth")
                 ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nested_package_requires_matching_worktree_registration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = tmp.path().join("branch");
+        let project = tree.join("apps/pkg");
+        let admin = tmp.path().join("repo.git/worktrees/branch");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(tree.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            admin.join("gitdir"),
+            tree.join(".git").as_os_str().as_bytes(),
+        )
+        .unwrap();
+        assert!(linked_worktree(&project));
+        fs::write(admin.join("gitdir"), "/somewhere/else/.git\n").unwrap();
+        assert!(!linked_worktree(&project));
     }
 }
