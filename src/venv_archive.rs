@@ -48,6 +48,7 @@ fn snapshot(
     inv: Option<&Inventory>,
     kind: &str,
     held_locks: &BTreeSet<(u64, u64)>,
+    shared_outputs: &BTreeSet<PathBuf>,
 ) -> io::Result<Manifest> {
     let mut manifest = Manifest::new();
     let mut pending = vec![PathBuf::new()];
@@ -92,7 +93,8 @@ fn snapshot(
             } else {
                 if !inv.map_or_else(
                     || {
-                        (cargo_cache::generated(kind, &path)
+                        (shared_outputs.contains(&path)
+                            || cargo_cache::generated(kind, &path)
                             || metadata_cache::generated(kind, &path))
                             && meta.is_file()
                             || kind == uv_cache::KIND
@@ -388,7 +390,18 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
         .iter()
         .map(|f| f.metadata().map(|m| (m.dev(), m.ino())))
         .collect::<io::Result<BTreeSet<_>>>()?;
-    let manifest = snapshot(&env, inventory.as_ref(), item.kind, &held_locks)?;
+    let shared_outputs = if item.kind == cargo_cache::DEPS {
+        cargo_cache::shared_outputs(&env, &parent)?
+    } else {
+        BTreeSet::new()
+    };
+    let manifest = snapshot(
+        &env,
+        inventory.as_ref(),
+        item.kind,
+        &held_locks,
+        &shared_outputs,
+    )?;
     if uv {
         uv_cache::check_consumers(&item.path)?;
         for (rel, member) in &manifest {
@@ -490,7 +503,13 @@ pub fn clean(root: &Root, item: &Item, attempt: &Attempt<'_>) -> io::Result<Path
             inventory.verify_sources()?;
         }
         venv::idle(if uv { &staged.path } else { project })?;
-        let check = snapshot(&staged, inventory.as_ref(), item.kind, &held_locks)?;
+        let check = snapshot(
+            &staged,
+            inventory.as_ref(),
+            item.kind,
+            &held_locks,
+            &shared_outputs,
+        )?;
         if pinned(&item.path)
             || check.len() != manifest.len()
             || !manifest.iter().all(|(p, m)| {

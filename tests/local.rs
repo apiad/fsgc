@@ -554,3 +554,49 @@ fn empty_installer_staging_entry_needs_a_signed_sibling() {
     age_tree(&project, 30);
     assert!(auto_env(tmp.path(), &project).contains("Removed"));
 }
+
+#[test]
+fn untagged_cargo_requires_compiler_profile_and_matching_library() {
+    let _guard = VOLUME.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("target");
+    let profile = target.join("release");
+    let fp = profile.join(".fingerprint/demo-0123456789abcdef");
+    let deps = profile.join("deps");
+    fs::create_dir_all(&deps).unwrap();
+    fs::create_dir_all(&fp).unwrap();
+    fs::write(tmp.path().join("Cargo.toml"), "[package]\nname='demo'").unwrap();
+    fs::write(profile.join(".cargo-lock"), b"").unwrap();
+    fs::write(deps.join("libdemo-0123456789abcdef.rlib"), vec![7; 2 << 20]).unwrap();
+    fs::write(target.join(".rustc_info.json"), br#"{"rustc_fingerprint":1,"outputs":{"1":{"success":true,"stdout":"rustc 1.90\nhost: x86_64-unknown-linux-gnu\nrelease: 1.90\n"}}}"#).unwrap();
+    fs::write(fp.join("lib-demo.json"), b"{}").unwrap();
+    age_tree(&target, 10);
+    assert!(!run(tmp.path(), &["--auto", "1b"]).contains("Removed"));
+    fs::write(
+        fp.join("lib-demo.json"),
+        br#"{"rustc":1,"target":2,"deps":[]}"#,
+    )
+    .unwrap();
+    fs::write(profile.join("libdemo.so"), b"retained binary").unwrap();
+    fs::write(deps.join("libdemo.so"), b"retained binary").unwrap();
+    fs::write(
+        deps.join("demo.d"),
+        format!(
+            "{}: src/lib.rs\n{}: src/lib.rs\n",
+            deps.join("demo.d").display(),
+            deps.join("libdemo.so").display()
+        ),
+    )
+    .unwrap();
+    age_tree(&target, 10);
+    assert!(run(tmp.path(), &["--auto", "1b"]).contains("outside package inventory"));
+    fs::remove_file(deps.join("libdemo.so")).unwrap();
+    fs::hard_link(profile.join("libdemo.so"), deps.join("libdemo.so")).unwrap();
+    age_tree(&target, 10);
+    let output = run(tmp.path(), &["--auto", "1b"]);
+    assert!(!deps.exists() && output.contains("Removed"), "{output}");
+    assert_eq!(
+        fs::read(profile.join("libdemo.so")).unwrap(),
+        b"retained binary"
+    );
+}

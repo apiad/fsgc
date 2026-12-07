@@ -102,3 +102,8 @@ The installed-file inventory, interpreter, activity and recovery checks still
 apply. For detached uv stores, age comes from the newest remaining bucket,
 file or project marker. Compacting an old index therefore does not mark its
 sibling packages as recently used.
+
+Cargo targets created by other build tools can lack CACHEDIR.TAG. In that case
+fsgc requires the cached compiler identity, a matching Cargo fingerprint record
+and the profile lock. For an unhashed shared library, both its dep-info record
+and its existing hard link in the build profile must agree.

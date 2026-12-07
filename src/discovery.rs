@@ -74,6 +74,7 @@ fn family(path: &Path, root: &Root) -> Option<&'static str> {
     } else if path.ends_with("target")
         && root.entry(&path.parent()?.join("Cargo.toml")).is_ok()
         && root.entry(&path.join("CACHEDIR.TAG")).is_err()
+        && !crate::cargo_cache::has_compiler_profile(root, path)
     {
         Some("Rust build")
     } else {
